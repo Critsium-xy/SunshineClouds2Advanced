@@ -1,3 +1,12 @@
+SunshineClouds2 Addon has some problems:
+
+1. Performance not good enough
+2. Denoiser is bad
+3. Cloud's edge are too hard
+4. Hard to be used with custom skybox
+
+This forked repo is meant to solve these problems.
+
 <img src="https://github.com/Bonkahe/SunshineClouds2/blob/main/githubstuff/Logo.png?raw=true">
 
 # SunshineClouds
