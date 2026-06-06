@@ -1,0 +1,152 @@
+#[compute]
+#version 450
+
+// Temporal resolve pass for the 2-pass cloud denoiser.
+// Pass 1 (SunshineCloudsCompute) now writes only the RAW single-sample cloud colour/data.
+// This pass reads that raw result WITH a spatial neighbourhood, reprojects the history,
+// clamps the history into the current frame's 3x3 colour AABB (neighbourhood clamping),
+// then blends. The clamp lets a high accumulation_decay clean the dither noise in stable
+// regions while preventing the stale history from smearing where content actually changed.
+
+#include "./CloudsInc.comp"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D raw_color_image;   // pass 1 raw colour (this frame)
+layout(binding = 1) uniform sampler2D raw_data_image;    // pass 1 raw data (init/traveled/finalDensity/depthBreak)
+
+layout(rgba16f, binding = 2) uniform image2D accum_1A_image; // colour history ping-pong
+layout(rgba16f, binding = 3) uniform image2D accum_1B_image;
+layout(rgba32f, binding = 4) uniform image2D accum_2A_image; // data history ping-pong
+layout(rgba32f, binding = 5) uniform image2D accum_2B_image;
+
+layout(rgba16f, binding = 6) uniform image2D resolved_color_image; // -> post pass
+layout(rgba32f, binding = 7) uniform image2D resolved_data_image;  // -> post pass
+
+layout(binding = 8) uniform uniformBuffer {
+	GenericData data;
+} genericData;
+
+layout(binding = 9, std140) uniform SceneDataBlock {
+	SceneData data;
+	SceneData prev_data;
+} scene_data_block;
+
+
+void main() {
+	ivec2 uv = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(genericData.data.raster_size);
+
+	if (uv.x >= size.x || uv.y >= size.y) {
+		return;
+	}
+
+	vec2 depthUV = (vec2(uv) + 0.5) / vec2(size);
+
+	// Current raw sample + its data.
+	vec4 raw = texelFetch(raw_color_image, uv, 0);
+	vec4 rawData = texelFetch(raw_data_image, uv, 0);
+	float initialdistanceSample = rawData.r;
+	float traveledDistance = rawData.g;
+	float finalDensityDistance = rawData.b;
+	float currentDepthBreak = rawData.a;
+
+	// --- Spatial neighbourhood AABB of the CURRENT frame (3x3). ---
+	// In noisy-but-static regions neighbours also carry noise, so the AABB is wide and the
+	// clean history survives the clamp (=> temporal smoothing). Where content changed the
+	// AABB no longer contains the stale history, so it gets pulled in (=> no ghosting).
+	vec4 nmin = raw;
+	vec4 nmax = raw;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			ivec2 nuv = clamp(uv + ivec2(x, y), ivec2(0), size - ivec2(1));
+			vec4 s = texelFetch(raw_color_image, nuv, 0);
+			nmin = min(nmin, s);
+			nmax = max(nmax, s);
+		}
+	}
+
+	// --- Reproject this pixel's world hit point into the previous frame (camera motion). ---
+	vec2 ndc = depthUV * 2.0 - 1.0;
+	vec4 viewPos = scene_data_block.data.inv_projection_matrix * vec4(ndc, 0.0, 1.0);
+	viewPos.xyz /= viewPos.w;
+	vec3 raydirection = normalize(mat3(scene_data_block.data.main_cam_inv_view_matrix) * normalize(viewPos.xyz));
+	vec3 rayOrigin = scene_data_block.data.main_cam_inv_view_matrix[3].xyz;
+
+	float maxstep = genericData.data.max_step_distance;
+	float accumdecay = genericData.data.accumilation_decay;
+	float usingaccumA = genericData.data.isAccumulationA;
+
+	vec3 worldFinalPos = rayOrigin + raydirection * traveledDistance;
+	vec3 delta = rayOrigin - scene_data_block.prev_data.main_cam_inv_view_matrix[3].xyz;
+	worldFinalPos += delta;
+
+	bool ovr = false;
+	vec4 reprojectedScreenPos = vec4(0.0);
+	#if ((GODOT_VERSION_MAJOR == 4) && (GODOT_VERSION_MINOR == 4)) || ((GODOT_VERSION_MAJOR == 4) && (GODOT_VERSION_MINOR == 5))
+		vec4 reprojectedClipPos = scene_data_block.prev_data.view_matrix * vec4(worldFinalPos, 1.0);
+		reprojectedClipPos.z -= 0.01;
+		if (reprojectedClipPos.z > 0.0) { ovr = true; }
+		reprojectedScreenPos = scene_data_block.prev_data.projection_matrix * reprojectedClipPos;
+	#else
+		mat4 view_matrix = transpose(mat4(
+			scene_data_block.prev_data.view_matrix[0],
+			scene_data_block.prev_data.view_matrix[1],
+			scene_data_block.prev_data.view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+		vec4 reprojectedClipPos = view_matrix * vec4(worldFinalPos, 1.0);
+		reprojectedClipPos.z -= 0.01;
+		if (reprojectedClipPos.z > 0.0) { ovr = true; }
+		reprojectedScreenPos = scene_data_block.prev_data.projection_matrix * reprojectedClipPos;
+	#endif
+
+	ndc = reprojectedScreenPos.xy / reprojectedScreenPos.w;
+	vec2 screen_position = (ndc * 0.5 + 0.5) - depthUV;
+	ivec2 adjustedUV = ivec2(int(screen_position.x * float(size.x)), int(screen_position.y * float(size.y))) + uv;
+	ivec2 clampedUV = clamp(adjustedUV, ivec2(0), size - ivec2(1));
+
+	float travelspeed = length(delta) + maxstep;
+	float if_break = max(float(ovr), abs(length(vec2(clampedUV - adjustedUV))));
+
+	// Fetch previous-frame resolved history at the reprojected location.
+	vec4 histColor;
+	vec4 histData;
+	if (usingaccumA > 0.0) {
+		histColor = imageLoad(accum_1A_image, clampedUV);
+		histData  = imageLoad(accum_2A_image, clampedUV);
+	} else {
+		histColor = imageLoad(accum_1B_image, clampedUV);
+		histData  = imageLoad(accum_2B_image, clampedUV);
+	}
+
+	vec4 resolvedColor;
+	vec4 resolvedData;
+
+	if (if_break > 0.0 || (currentDepthBreak != histData.a && abs(initialdistanceSample - histData.r) > travelspeed * 0.5)) {
+		// Disocclusion / offscreen / depth break: rebuild from this frame.
+		resolvedColor = raw;
+		resolvedData = vec4(initialdistanceSample, traveledDistance, finalDensityDistance, currentDepthBreak);
+	} else {
+		// Neighbourhood clamp + temporal blend.
+		vec4 clampedHist = clamp(histColor, nmin, nmax);
+		resolvedColor = clampedHist * accumdecay + raw * (1.0 - accumdecay);
+		resolvedData.r = mix(histData.r, initialdistanceSample, 1.0 - accumdecay);
+		resolvedData.g = mix(histData.g, traveledDistance, 1.0 - accumdecay);
+		resolvedData.b = mix(histData.b, finalDensityDistance, 1.0 - accumdecay);
+		resolvedData.a = currentDepthBreak;
+	}
+
+	resolvedData.r = min(resolvedData.r, initialdistanceSample);
+
+	// Write next-frame history (ping-pong) and the resolved output for the post pass.
+	if (usingaccumA > 0.0) {
+		imageStore(accum_1B_image, uv, resolvedColor);
+		imageStore(accum_2B_image, uv, resolvedData);
+	} else {
+		imageStore(accum_1A_image, uv, resolvedColor);
+		imageStore(accum_2A_image, uv, resolvedData);
+	}
+
+	imageStore(resolved_color_image, uv, resolvedColor);
+	imageStore(resolved_data_image, uv, resolvedData);
+}

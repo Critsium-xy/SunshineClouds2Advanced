@@ -117,6 +117,12 @@ var prepass_pipeline : RID = RID()
 var postpass_shader : RID = RID()
 var postpass_pipeline : RID = RID()
 
+var taa_shader : RID = RID()
+var taa_pipeline : RID = RID()
+
+var denoise_shader : RID = RID()
+var denoise_pipeline : RID = RID()
+
 var display_shader : RID = RID()
 var display_pipeline : RID = RID()
 var display_vertex_format : int
@@ -207,6 +213,22 @@ func clear_compute():
 		if postpass_shader.is_valid():
 			rd.free_rid(postpass_shader)
 		postpass_shader = RID()
+
+		if taa_pipeline.is_valid():
+			rd.free_rid(taa_pipeline)
+		taa_pipeline = RID()
+
+		if taa_shader.is_valid():
+			rd.free_rid(taa_shader)
+		taa_shader = RID()
+
+		if denoise_pipeline.is_valid():
+			rd.free_rid(denoise_pipeline)
+		denoise_pipeline = RID()
+
+		if denoise_shader.is_valid():
+			rd.free_rid(denoise_shader)
+		denoise_shader = RID()
 
 		if display_pipeline.is_valid():
 			rd.free_rid(display_pipeline)
@@ -365,6 +387,40 @@ func initialize_compute():
 		return
 
 
+	var taa_compute_shader : RDShaderFile = ResourceLoader.load("res://addons/SunshineClouds2/SunshineCloudsTAA.glsl")
+	if not taa_compute_shader:
+		enabled = false
+		printerr("TAA Shader not found on load.")
+		clear_compute()
+		return
+	var taa_shader_spirv = taa_compute_shader.get_spirv()
+	taa_shader = rd.shader_create_from_spirv(taa_shader_spirv)
+	if taa_shader.is_valid():
+		taa_pipeline = rd.compute_pipeline_create(taa_shader)
+	else:
+		enabled = false
+		printerr("TAA Shader failed to compile.")
+		clear_compute()
+		return
+
+
+	var denoise_compute_shader : RDShaderFile = ResourceLoader.load("res://addons/SunshineClouds2/SunshineCloudsDenoise.glsl")
+	if not denoise_compute_shader:
+		enabled = false
+		printerr("Denoise Shader not found on load.")
+		clear_compute()
+		return
+	var denoise_shader_spirv = denoise_compute_shader.get_spirv()
+	denoise_shader = rd.shader_create_from_spirv(denoise_shader_spirv)
+	if denoise_shader.is_valid():
+		denoise_pipeline = rd.compute_pipeline_create(denoise_shader)
+	else:
+		enabled = false
+		printerr("Denoise Shader failed to compile.")
+		clear_compute()
+		return
+
+
 	var display_shader_spirv = display_shader_file.get_spirv()
 	display_shader = rd.shader_create_from_spirv(display_shader_spirv)
 	if not display_shader.is_valid():
@@ -459,7 +515,7 @@ func _render_callback(effect_callback_type, render_data):
 			var view_count = buffers.get_view_count()
 			var rendersceneData : RenderSceneData = render_data.get_render_scene_data();
 			
-			if size != last_size or uniform_sets == null or uniform_sets.size() != view_count * 4 or color_images.size() == 0 or color_images[0] != buffers.get_color_layer(0) or blit_screen_images.size() == 0 or msaa_mode != last_msaa_mode:
+			if size != last_size or uniform_sets == null or uniform_sets.size() != view_count * 6 or color_images.size() == 0 or color_images[0] != buffers.get_color_layer(0) or blit_screen_images.size() == 0 or msaa_mode != last_msaa_mode:
 				initialize_compute()
 				initialize_raster_pipelines(buffers.get_color_layer(0, is_msaa_on), buffers.get_depth_layer(0, is_msaa_on))
 
@@ -489,17 +545,30 @@ func _render_callback(effect_callback_type, render_data):
 					base_colorformat.format = RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
 					base_colorformat.width = new_size.x
 					base_colorformat.height = new_size.y
+
+					# Color accumulation (accum_1) only carries cloud color/density, half precision
+					# is plenty and halves its per-frame read/write bandwidth vs the 32f data buffer.
+					var half_colorformat : RDTextureFormat = rd.texture_get_format(color_images[view])
+					half_colorformat.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+					half_colorformat.width = new_size.x
+					half_colorformat.height = new_size.y
+					var blankImageData16 : PackedByteArray = []
+					blankImageData16.resize(new_size.x * new_size.y * 4 * 2)
 					
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
-					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
-					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
+					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16]))
+					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16]))
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
 					
 					#reflections
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
-					
+
+					# raw current-frame buffers (pass 1 writes, TAA pass samples with a neighbourhood)
+					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16])) # idx 7: raw_color
+					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData])) # idx 8: raw_data
+
 					general_data_buffer = rd.uniform_buffer_create(256)
 					
 					var depthformat : RDTextureFormat = rd.texture_get_format(depth_image)
@@ -538,39 +607,17 @@ func _render_callback(effect_callback_type, render_data):
 					var output_data_uniform = RDUniform.new()
 					output_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 					output_data_uniform.binding = 0
-					output_data_uniform.add_id(accumulation_textures[view * 7])
+					output_data_uniform.add_id(accumulation_textures[view * 9 + 8]) # raw_data
 					uniforms_array.append(output_data_uniform)
 					
 					var output_color_uniform = RDUniform.new()
 					output_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 					output_color_uniform.binding = 1
-					output_color_uniform.add_id(accumulation_textures[view * 7 + 1])
+					output_color_uniform.add_id(accumulation_textures[view * 9 + 7]) # raw_color
 					uniforms_array.append(output_color_uniform)
 					
-					var accum1A_uniform = RDUniform.new()
-					accum1A_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					accum1A_uniform.binding = 2
-					accum1A_uniform.add_id(accumulation_textures[view * 7 + 2])
-					uniforms_array.append(accum1A_uniform)
-					
-					var accum1B_uniform = RDUniform.new()
-					accum1B_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					accum1B_uniform.binding = 3
-					accum1B_uniform.add_id(accumulation_textures[view * 7 + 3])
-					uniforms_array.append(accum1B_uniform)
-					
-					var accum2A_uniform = RDUniform.new()
-					accum2A_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					accum2A_uniform.binding = 4
-					accum2A_uniform.add_id(accumulation_textures[view * 7 + 4])
-					uniforms_array.append(accum2A_uniform)
-					
-					var accum2B_uniform = RDUniform.new()
-					accum2B_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					accum2B_uniform.binding = 5
-					accum2B_uniform.add_id(accumulation_textures[view * 7 + 5])
-					uniforms_array.append(accum2B_uniform)
-					
+					# accumulation images (bindings 2-5) moved to the TAA resolve pass below.
+
 					var depth_uniform = RDUniform.new()
 					depth_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 					depth_uniform.binding = 6
@@ -660,32 +707,125 @@ func _render_callback(effect_callback_type, render_data):
 					uniform_sets.append(rd.uniform_set_create(uniforms_array, shader, 0))
 					#endregion
 
+					#region TAA Resolve Compute Shader
+					var taa_uniforms_array : Array[RDUniform] = []
+
+					var taa_raw_color_uniform = RDUniform.new()
+					taa_raw_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+					taa_raw_color_uniform.binding = 0
+					taa_raw_color_uniform.add_id(nearest_sampler)
+					taa_raw_color_uniform.add_id(accumulation_textures[view * 9 + 7])
+					taa_uniforms_array.append(taa_raw_color_uniform)
+
+					var taa_raw_data_uniform = RDUniform.new()
+					taa_raw_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+					taa_raw_data_uniform.binding = 1
+					taa_raw_data_uniform.add_id(nearest_sampler)
+					taa_raw_data_uniform.add_id(accumulation_textures[view * 9 + 8])
+					taa_uniforms_array.append(taa_raw_data_uniform)
+
+					var taa_accum1A_uniform = RDUniform.new()
+					taa_accum1A_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					taa_accum1A_uniform.binding = 2
+					taa_accum1A_uniform.add_id(accumulation_textures[view * 9 + 2])
+					taa_uniforms_array.append(taa_accum1A_uniform)
+
+					var taa_accum1B_uniform = RDUniform.new()
+					taa_accum1B_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					taa_accum1B_uniform.binding = 3
+					taa_accum1B_uniform.add_id(accumulation_textures[view * 9 + 3])
+					taa_uniforms_array.append(taa_accum1B_uniform)
+
+					var taa_accum2A_uniform = RDUniform.new()
+					taa_accum2A_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					taa_accum2A_uniform.binding = 4
+					taa_accum2A_uniform.add_id(accumulation_textures[view * 9 + 4])
+					taa_uniforms_array.append(taa_accum2A_uniform)
+
+					var taa_accum2B_uniform = RDUniform.new()
+					taa_accum2B_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					taa_accum2B_uniform.binding = 5
+					taa_accum2B_uniform.add_id(accumulation_textures[view * 9 + 5])
+					taa_uniforms_array.append(taa_accum2B_uniform)
+
+					var taa_resolved_color_uniform = RDUniform.new()
+					taa_resolved_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					taa_resolved_color_uniform.binding = 6
+					taa_resolved_color_uniform.add_id(accumulation_textures[view * 9 + 1])
+					taa_uniforms_array.append(taa_resolved_color_uniform)
+
+					var taa_resolved_data_uniform = RDUniform.new()
+					taa_resolved_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					taa_resolved_data_uniform.binding = 7
+					taa_resolved_data_uniform.add_id(accumulation_textures[view * 9 + 0])
+					taa_uniforms_array.append(taa_resolved_data_uniform)
+
+					var taa_camera_uniform = RDUniform.new()
+					taa_camera_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
+					taa_camera_uniform.binding = 8
+					taa_camera_uniform.add_id(general_data_buffer)
+					taa_uniforms_array.append(taa_camera_uniform)
+
+					var taa_camera_data_uniform = RDUniform.new()
+					taa_camera_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
+					taa_camera_data_uniform.binding = 9
+					taa_camera_data_uniform.add_id(cameraData)
+					taa_uniforms_array.append(taa_camera_data_uniform)
+
+					uniform_sets.append(rd.uniform_set_create(taa_uniforms_array, taa_shader, 0))
+					#endregion
+
+					#region Denoise Compute Shader
+					var denoise_uniforms_array : Array[RDUniform] = []
+
+					var denoise_input_uniform = RDUniform.new()
+					denoise_input_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+					denoise_input_uniform.binding = 0
+					denoise_input_uniform.add_id(nearest_sampler)
+					denoise_input_uniform.add_id(accumulation_textures[view * 9 + 1]) # resolved_color
+					denoise_uniforms_array.append(denoise_input_uniform)
+
+					var denoise_output_uniform = RDUniform.new()
+					denoise_output_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+					denoise_output_uniform.binding = 1
+					denoise_output_uniform.add_id(accumulation_textures[view * 9 + 7]) # reuse raw_color as denoised scratch
+					denoise_uniforms_array.append(denoise_output_uniform)
+
+					var denoise_camera_uniform = RDUniform.new()
+					denoise_camera_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
+					denoise_camera_uniform.binding = 2
+					denoise_camera_uniform.add_id(general_data_buffer)
+					denoise_uniforms_array.append(denoise_camera_uniform)
+
+					uniform_sets.append(rd.uniform_set_create(denoise_uniforms_array, denoise_shader, 0))
+					#endregion
+
 					#region Post Pass Compute Shader
 					var postpass_uniforms_array : Array[RDUniform] = []
 					var prepass_color_data_uniform = RDUniform.new()
 					prepass_color_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 					prepass_color_data_uniform.binding = 0
 					prepass_color_data_uniform.add_id(linear_sampler_no_repeat)
-					prepass_color_data_uniform.add_id(accumulation_textures[view * 7])
+					prepass_color_data_uniform.add_id(accumulation_textures[view * 9]) # resolved_data
 					postpass_uniforms_array.append(prepass_color_data_uniform)
 					
 					var prepass_color_uniform = RDUniform.new()
 					prepass_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 					prepass_color_uniform.binding = 1
 					prepass_color_uniform.add_id(linear_sampler_no_repeat)
-					prepass_color_uniform.add_id(accumulation_textures[view * 7 + 1])
+					prepass_color_uniform.add_id(accumulation_textures[view * 9 + 7]) # denoised colour (render res)
 					postpass_uniforms_array.append(prepass_color_uniform)
 					
 					
 					var postpass_reflections_uniform = RDUniform.new()
 					postpass_reflections_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 					postpass_reflections_uniform.binding = 2
-					postpass_reflections_uniform.add_id(accumulation_textures[view * 7 + 6])
+					postpass_reflections_uniform.add_id(accumulation_textures[view * 9 + 6])
 					postpass_uniforms_array.append(postpass_reflections_uniform)
 					
 					if (reflections_globalshaderparam != ""):
 						var newTexture = Texture2DRD.new()
-						newTexture.texture_rd_rid = accumulation_textures[view * 7 + 6]
+						newTexture.texture_rd_rid = accumulation_textures[view * 9 + 6]
 						RenderingServer.global_shader_parameter_set(reflections_globalshaderparam, newTexture)
 
 					var postpass_input_screen_uniform = RDUniform.new()
@@ -774,25 +914,37 @@ func _render_callback(effect_callback_type, render_data):
 			for view in view_count:
 				var prepass_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(prepass_list, prepass_pipeline)
-				rd.compute_list_bind_uniform_set(prepass_list, uniform_sets[view * 4], 0)
+				rd.compute_list_bind_uniform_set(prepass_list, uniform_sets[view * 6], 0)
 				rd.compute_list_dispatch(prepass_list, x_groups, y_groups, 1)
 				rd.compute_list_end()
 
 				var compute_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(compute_list, pipeline)
-				rd.compute_list_bind_uniform_set(compute_list, uniform_sets[view * 4 + 1], 0)
+				rd.compute_list_bind_uniform_set(compute_list, uniform_sets[view * 6 + 1], 0)
 				rd.compute_list_dispatch(compute_list, x_groups, y_groups, 1)
+				rd.compute_list_end()
+
+				var taa_list = rd.compute_list_begin()
+				rd.compute_list_bind_compute_pipeline(taa_list, taa_pipeline)
+				rd.compute_list_bind_uniform_set(taa_list, uniform_sets[view * 6 + 2], 0)
+				rd.compute_list_dispatch(taa_list, x_groups, y_groups, 1)
+				rd.compute_list_end()
+
+				var denoise_list = rd.compute_list_begin()
+				rd.compute_list_bind_compute_pipeline(denoise_list, denoise_pipeline)
+				rd.compute_list_bind_uniform_set(denoise_list, uniform_sets[view * 6 + 3], 0)
+				rd.compute_list_dispatch(denoise_list, x_groups, y_groups, 1)
 				rd.compute_list_end()
 
 				var postpass_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(postpass_list, postpass_pipeline)
-				rd.compute_list_bind_uniform_set(postpass_list, uniform_sets[view * 4 + 2], 0)
+				rd.compute_list_bind_uniform_set(postpass_list, uniform_sets[view * 6 + 4], 0)
 				rd.compute_list_dispatch(postpass_list, prepass_x_groups, prepass_y_groups, 1)
 				rd.compute_list_end()
 
 				var display_list := rd.draw_list_begin(framebuffer, RenderingDevice.DRAW_DEFAULT_ALL)
 				rd.draw_list_bind_render_pipeline(display_list, display_pipeline)
-				rd.draw_list_bind_uniform_set(display_list, uniform_sets[view * 4 + 3], 0)
+				rd.draw_list_bind_uniform_set(display_list, uniform_sets[view * 6 + 5], 0)
 				rd.draw_list_bind_vertex_array(display_list, display_vertex_array)
 				rd.draw_list_draw(display_list, false, 1)
 				rd.draw_list_end()

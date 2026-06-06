@@ -8,14 +8,9 @@
 // Invocations in the (x, y, z) dimension
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(rgba16f, binding = 0) uniform image2D output_data_image;
+layout(rgba32f, binding = 0) uniform image2D output_data_image;
 layout(rgba16f, binding = 1) uniform image2D output_color_image;
-
-layout(rgba32f, binding = 2) uniform image2D accum_1A_image;
-layout(rgba32f, binding = 3) uniform image2D accum_1B_image;
-
-layout(rgba32f, binding = 4) uniform image2D accum_2A_image;
-layout(rgba32f, binding = 5) uniform image2D accum_2B_image;
+// bindings 2-5 (temporal accumulation) now live in the dedicated TAA resolve pass.
 
 layout(binding = 6) uniform sampler2D depth_image;
 layout(binding = 7) uniform sampler2D extra_large_noise;
@@ -117,6 +112,16 @@ float HenyeyGreenstein(float g, float costh)
     return (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * costh, 3.0/2.0));
 }
 
+// (b) backlit forward-scatter "silver lining" constants (hard-coded, tune to taste):
+const float SILVER_FORWARD_G = 0.85; // sharp forward lobe -> bright peak when looking toward the sun
+const float SILVER_BACK_G    = 0.35; // broader secondary lobe so the glow isn't a pinpoint
+const float SILVER_LOBE_MIX  = 0.5;  // 0 = only the broad lobe, 1 = only the sharp lobe
+const float SILVER_INTENSITY = 0.6;  // overall strength of the through-cloud glow
+const float SILVER_PENETRATION = 0.12; // forward-scattered light penetrates deep, so the glow's
+                                       // transmittance only "sees" a fraction of the optical depth.
+                                       // Also compensates for the cheap coarse shadow march reading
+                                       // clouds as thicker. Lower = light punches through more (brighter).
+
 bool renderBayer(ivec2 fragCoord, int framecount)
 {
 	//int BAYER = 16;
@@ -176,7 +181,6 @@ float sampleScene(
 		if (!ambientsample && curlHeightSample > 0.0 && min(curlPower, lod) > 0.5){
 			
 			float curlLod = remap(lod, 0.5, 1.0, 0.0, 1.0);
-			worldPosition += (((texture(curl_noise, (worldPosition - mediumNoisePos) / mediumnoisescale).xyz * 2.0) - 1.0) * vec3(1.0, 0.2, 1.0) + vec3(WindDirection.x, 0.0, WindDirection.y) * 0.9) * curlPower * curlHeightSample * curlLod;
 			worldPosition += (((texture(curl_noise, (worldPosition - mediumNoisePos) / mediumnoisescale).xyz * 2.0) - 1.0) * vec3(1.0, 0.2, 1.0) + vec3(WindDirection.x, 0.0, WindDirection.y) * 0.9) * curlPower * curlHeightSample * curlLod;
 			worldPosition += (((texture(curl_noise, (worldPosition - mediumNoisePos) / mediumnoisescale).xyz * 2.0) - 1.0) * vec3(1.0, 0.2, 1.0) + vec3(WindDirection.x, 0.0, WindDirection.y) * 0.9) * curlPower * curlHeightSample * curlLod;
 			
@@ -276,7 +280,9 @@ float sampleLighting(
 			heightGradient = clamp(smoothstep(sunUpValue - 0.1, sunUpValue, heightGradient), 0.0, 1.0);
 			float extraLargeShape = texture(extra_large_noise, (curPos.xz - extralargeNoisePos.xz) / extralargenoisescale).a;
 
-			thisDensity = sampleScene(largeNoisePos, mediumNoisePos, smallNoisePos, curPos, cloudceiling, cloudfloor, extraLargeShape, largenoisescale, mediumnoisescale, smallnoisescale, coverage, smallscalePower, curlPower, lod, true) * densityMultiplier * eachStepWeight;
+			// Self-shadow march uses the cheap large-scale-only sample: shadows don't need the
+			// medium/small erosion or curl, so this cuts ~half the texture fetches in the hottest loop.
+			thisDensity = sampleSceneCoarse(largeNoisePos, curPos, cloudceiling, cloudfloor, extraLargeShape, largenoisescale, coverage, lod) * densityMultiplier * eachStepWeight;
 			// if (thisDensity <= 0.0){
 			// 	break;
 			// }
@@ -695,7 +701,15 @@ void main() {
 		if (clamp(curPos.y, cloudfloor, cloudceiling) == curPos.y){
 
 			curLod = 1.0 - clamp(traveledDistance / lodMaxDistance, 0.0, 1.0);
-			// newdensity = sampleSceneCoarse(largeNoisePos, curPos, cloudceiling, cloudfloor, maskSample.a, largenoiseScale, coverage, curLod);
+			// Cheap large-scale-only probe: where there is no large cloud shape the full
+			// multi-octave + curl sample (and the lighting march) can only return zero, so skip
+			// it and take a big step. Detail noise only erodes the large shape, never adds to it.
+			float coarseDensity = sampleSceneCoarse(largeNoisePos, curPos, cloudceiling, cloudfloor, maskSample.a, largenoiseScale, coverage, curLod);
+			if (coarseDensity <= 0.0){
+				newdensity = 0.0;
+				newStep = maxstep;
+			}
+			else{
 			newdensity = pow(sampleScene(largeNoisePos, mediumNoisePos, smallNoisePos, curPos, cloudceiling, cloudfloor, maskSample.a, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod, false) * densityMultiplier, sharpness) * depthFade;
 			// if (newdensity > 0.0) {
 			// 	newdensity = pow(sampleScene(largeNoisePos, mediumNoisePos, smallNoisePos, curPos, cloudceiling, cloudfloor, maskSample.a, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod, false) * densityMultiplier, sharpness) * depthFade;
@@ -715,15 +729,31 @@ void main() {
 					vec3 sundir = directionalLights[lightI].direction.xyz;
 					float sunUpWeight = directionalLightSunUpPower[lightI].r;
 
+					// Skip the entire shadow march for lights that are effectively off (near-zero
+					// intensity) - e.g. the sun at night / the moon during the day in a time-of-day
+					// cycle. Their contribution is ~0 anyway, so this just saves the expensive march.
+					if (directionalLights[lightI].color.a < 0.001) { continue; }
+
 					int thislightingStepCount = min(int(directionalLights[lightI].direction.w), lightingStepCount);
 					float henyeygreenstein =  pow(HenyeyGreenstein(genericData.data.anisotropy, directionalLightSunUpPower[lightI].b), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy)); 
 					float densitySample = sampleLighting(thislightingStepCount, curPos, extralargeNoisePos, largeNoisePos, mediumNoisePos, smallNoisePos, sundir, densityMultiplier * lightingdensityMultiplier, sunUpWeight, lightingStepDistance, cloudceiling, cloudfloor, extralargenoiseScale, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod);
+					float opticalDepthToSun = densitySample; // raw optical depth toward the sun, reused for the silver lining (no extra march)
 					densitySample = BeersLaw(lightingStepDistance, densitySample * henyeygreenstein);
 					//densitySample = Powder(lightingStepDistance, densitySample);
 					float thisStepLightingWeight = (pow(densitySample, lightingSharpness)) * sunUpWeight;
 					
 
-					lightColor.rgb += pow(directionalLights[lightI].color.rgb * directionalLights[lightI].color.a * thisStepLightingWeight, vec3(2.2)) * powderEffect;
+					vec3 sunRadiance = pow(directionalLights[lightI].color.rgb * directionalLights[lightI].color.a, vec3(2.2));
+					lightColor.rgb += sunRadiance * pow(thisStepLightingWeight, 2.2) * powderEffect;
+
+					// (b) backlit "silver lining": dual-lobe forward in-scatter. Peaks when the view ray
+					// looks toward the sun AND the sun still penetrates (low optical depth = thin/backlit
+					// edges). Deliberately NOT multiplied by powderEffect, so those edges glow instead of
+					// being darkened. Reuses opticalDepthToSun, so no extra shadow march.
+					float costh = directionalLightSunUpPower[lightI].b;
+					float forwardPhase = mix(HenyeyGreenstein(SILVER_BACK_G, costh), HenyeyGreenstein(SILVER_FORWARD_G, costh), SILVER_LOBE_MIX);
+					float sunTransmittance = BeersLaw(lightingStepDistance, opticalDepthToSun * SILVER_PENETRATION);
+					lightColor.rgb += sunRadiance * (forwardPhase * sunTransmittance * SILVER_INTENSITY * sunUpWeight);
 					directionalLightSunUpPower[lightI].g += directionalLights[lightI].color.a * thisStepLightingWeight;
 					// if (thislightingStepCount > 0){
 					// 	float henyeygreenstein =  pow(HenyeyGreenstein(genericData.data.anisotropy, directionalLightSunUpPower[lightI].b), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy)); 
@@ -800,6 +830,8 @@ void main() {
 				newStep = maxstep;
 			}
 
+			}
+
 			if (i == 0){
 				newdensity = mix(newdensity, 0.0, traveledDistance / maxstep);
 			}
@@ -830,7 +862,12 @@ void main() {
 		
 	}
 
-	density *= clamp(smoothstep(maxstep * stepCount, minstep * stepCount, traveledDistance), 0.0, 1.0);
+	// Fade clouds approaching the march-budget limit, based on the cloud's ACTUAL distance
+	// (highestDensityDistance), NOT the total ray-march length. Using traveledDistance made thin
+	// clouds over empty sky vanish: the ray marches to the max looking for more cloud, lands in the
+	// fade band, and gets scaled to ~0 - while the same wisp backed by dense cloud early-outs and
+	// stays visible. Keying on the cloud distance keeps near/thin clouds while still fading the horizon.
+	density *= clamp(smoothstep(maxstep * stepCount, minstep * stepCount, highestDensityDistance), 0.0, 1.0);
 
 	ambient = clamp(ambient / lightingSamples, 0.0, 1.0);
 	paintedColor = clamp(paintedColor / lightingSamples, 0.0, 1.0);
@@ -842,9 +879,11 @@ void main() {
 	// lightColor.rgb = ambientLight + clamp(lightColor.rgb / lightingSamples, vec3(0.0), vec3(1.0));
 	lightColor.a = density;
 
+#if 0 // cloud's own Rayleigh/Mie atmospheric scattering disabled: horizon/sky blending is now
+      // handled by the post-pass sky dissolve (#2), and this was computed every frame regardless.
 	vec3 physicalFogColor = lightColor.rgb;
 	float fogweight = 0.0;
-	
+
 	if (linear_depth > maxstep && directionalLightCount > 0.0){
 		for (float i = 0.0; i < directionalLightCount; i++){
 			DirectionalLight light = directionalLights[int(i)];
@@ -864,12 +903,20 @@ void main() {
 
 
 	lightColor.rgb = mix(physicalFogColor, mix(lightColor.rgb, ambientfogdistancecolor, fogweight),  genericData.data.atmosphere_simple_blend);
+#endif
 	//lightColor.rgb = physicalFogColor;
 	// initialdistanceSample = max(initialdistanceSample, 0.0);
 
 
 	//accumulation preperation:
 	float finalDensityDistance = min(traveledDistance, highestDensityDistance);
+
+	// 2-pass split: this pass writes only the RAW single-sample result. The temporal resolve
+	// (reprojection + spatial neighbourhood clamp + blend) now happens in SunshineCloudsTAA.glsl.
+	imageStore(output_color_image, uv, lightColor);
+	imageStore(output_data_image, uv, vec4(initialdistanceSample, traveledDistance, finalDensityDistance, float(depthBreak)));
+
+#if 0
 	vec3 worldFinalPos = rayOrigin + raydirection * traveledDistance;
 	vec3 delta = rayOrigin - scene_data_block.prev_data.main_cam_inv_view_matrix[3].xyz;
 	worldFinalPos += delta;
@@ -929,6 +976,14 @@ void main() {
 	//linear_depth = max(linear_depth, traveledDistance);
 	float travelspeed = length(delta) + maxstep;
 	//bool debugCollisions = false;
+
+	// Anti-ghosting thresholds: luma difference between this frame's sample and the reprojected
+	// history. Small differences are treated as render noise and get full temporal smoothing;
+	// large differences are treated as changed content (cloud moved over sky / disocclusion the
+	// hard reject missed) and progressively drop the history so high decay no longer smears.
+	// Tunable: lower ghostT1 = more aggressive anti-ghosting (but slightly noisier on motion).
+	float ghostT0 = 0.10;
+	float ghostT1 = 0.55;
 	if (usingaccumA > 0.0){
 		currentColorAccumilation = imageLoad(accum_1A_image, adjustedUV).rgba;
 		currentDataAccumilation = imageLoad(accum_2A_image, adjustedUV).rgba;
@@ -947,11 +1002,13 @@ void main() {
 			currentDataAccumilation.b = finalDensityDistance;
 		}
 		else{
-			currentColorAccumilation = (currentColorAccumilation * accumdecay) + lightColor * (1.0 - accumdecay);
+			float lumaDiff = abs(dot(lightColor.rgb, vec3(0.299, 0.587, 0.114)) - dot(currentColorAccumilation.rgb, vec3(0.299, 0.587, 0.114)));
+			float effDecay = accumdecay * (1.0 - smoothstep(ghostT0, ghostT1, lumaDiff));
+			currentColorAccumilation = (currentColorAccumilation * effDecay) + lightColor * (1.0 - effDecay);
 
-			currentDataAccumilation.r = mix(currentDataAccumilation.r, initialdistanceSample, (1.0 - accumdecay));
-			currentDataAccumilation.g = mix(currentDataAccumilation.g, traveledDistance,  (1.0 - accumdecay));
-			currentDataAccumilation.b = mix(currentDataAccumilation.b, finalDensityDistance,  (1.0 - accumdecay));
+			currentDataAccumilation.r = mix(currentDataAccumilation.r, initialdistanceSample, (1.0 - effDecay));
+			currentDataAccumilation.g = mix(currentDataAccumilation.g, traveledDistance,  (1.0 - effDecay));
+			currentDataAccumilation.b = mix(currentDataAccumilation.b, finalDensityDistance,  (1.0 - effDecay));
 		}
 
 		currentDataAccumilation.a = currentDepthBreak;
@@ -977,11 +1034,13 @@ void main() {
 			currentDataAccumilation.b = finalDensityDistance;
 		}
 		else{
-			currentColorAccumilation = (currentColorAccumilation * accumdecay) + lightColor * (1.0 - accumdecay);
+			float lumaDiff = abs(dot(lightColor.rgb, vec3(0.299, 0.587, 0.114)) - dot(currentColorAccumilation.rgb, vec3(0.299, 0.587, 0.114)));
+			float effDecay = accumdecay * (1.0 - smoothstep(ghostT0, ghostT1, lumaDiff));
+			currentColorAccumilation = (currentColorAccumilation * effDecay) + lightColor * (1.0 - effDecay);
 
-			currentDataAccumilation.r = mix(currentDataAccumilation.r, initialdistanceSample, (1.0 - accumdecay));
-			currentDataAccumilation.g = mix(currentDataAccumilation.g, traveledDistance,  (1.0 - accumdecay));
-			currentDataAccumilation.b = mix(currentDataAccumilation.b, finalDensityDistance,  (1.0 - accumdecay));
+			currentDataAccumilation.r = mix(currentDataAccumilation.r, initialdistanceSample, (1.0 - effDecay));
+			currentDataAccumilation.g = mix(currentDataAccumilation.g, traveledDistance,  (1.0 - effDecay));
+			currentDataAccumilation.b = mix(currentDataAccumilation.b, finalDensityDistance,  (1.0 - effDecay));
 		}
 
 		currentDataAccumilation.a = currentDepthBreak;
@@ -1010,4 +1069,5 @@ void main() {
 	imageStore(output_color_image, uv, currentColorAccumilation);
 	imageStore(output_data_image, uv, currentDataAccumilation);
 	//}
+#endif
 }

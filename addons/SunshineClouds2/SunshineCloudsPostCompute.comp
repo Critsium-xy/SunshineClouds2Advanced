@@ -287,17 +287,11 @@ void main() {
 	float minstep = genericData.data.min_step_distance;
 	float maxstep = genericData.data.max_step_distance;
 
-	float blurPower = genericData.data.blurPower;
 	float maxTheoreticalStep = genericData.data.max_step_count * maxstep;
 
-	blurPower = mix(blurPower, 0.0, currentColorData.b / maxTheoreticalStep);
-
-	if (blurPower > 0.0){
-		float blurHorizontal = blurPower / float(size.x);
-		float blurVertical = blurPower / float(size.y);
-		float blurQuality = genericData.data.blurQuality;
-		currentAccumilation = radialBlurColor(currentAccumilation, input_color_image, input_data_image, accumUV, lowres_sizefloat, blurQuality * 4.0, blurVertical, blurHorizontal, blurQuality);
-	}
+	// The cloud buffer is already spatially denoised at render resolution by the dedicated
+	// denoise pass, so here we only need a smooth bicubic upscale before compositing.
+	currentAccumilation = texture2D_bicubic(input_color_image, accumUV, lowres_sizefloat);
 
 	// Convert screen coordinates to normalized device coordinates
 	vec2 clipUV = vec2(depthUV.x, depthUV.y);
@@ -350,6 +344,7 @@ void main() {
 
 		vec4 color = texelFetchMSAA(input_screen_image, uv, sampleIdx);
 
+#if 0 // cloud's own atmospheric scattering disabled - the sky dissolve (#2) blends clouds into the real skybox
 		vec3 ambientfogdistancecolor = genericData.data.ambientfogdistancecolor.rgb * genericData.data.ambientfogdistancecolor.a;
 		float atmosphericDensity = genericData.data.atmospheric_density;
 		float directionalLightCount = genericData.data.directionalLightsCount;
@@ -375,8 +370,17 @@ void main() {
 		}
 
         color.rgb = mix(physicalFogColor, mix(color.rgb, ambientfogdistancecolor, clamp(fogweight, 0.0, 1.0)),  genericData.data.atmosphere_simple_blend);
+#endif
 
-		color.rgb = mix(color.rgb, currentAccumilation.rgb, density);
+		// #2 sky dissolve: fade distant clouds toward the actual rendered background (= your
+		// skybox in that exact direction, per-pixel) so they melt into ANY custom sky instead of a
+		// flat atmosphere colour. Uses the cloud's real distance, not the ray-march length.
+		// Tunable: 0.6 = fraction of the max march distance where the dissolve begins.
+		float cloudDist = currentColorData.b; // finalDensityDistance
+		float skyBlend = smoothstep(maxTheoreticalStep * 0.6, maxTheoreticalStep, cloudDist);
+		vec3 cloudColor = mix(currentAccumilation.rgb, color.rgb, skyBlend);
+
+		color.rgb = mix(color.rgb, cloudColor, density);
 		// color.rgb = vec3(clamp(traveledDistance / maxTheoreticalStep, 0.0, 1.0));
 
 		if (debugCollisions){

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dqip5sfgluf3m"
+path="res://.godot/imported/SunshineCloudsDenoise.glsl-861f52af7610a56ffed269e6c10d7c27.res"
+
+[deps]
+
+source_file="res://addons/SunshineClouds2/SunshineCloudsDenoise.glsl"
+dest_files=["res://.godot/imported/SunshineCloudsDenoise.glsl-861f52af7610a56ffed269e6c10d7c27.res"]
+
+[params]
+
