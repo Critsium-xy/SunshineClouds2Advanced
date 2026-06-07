@@ -372,13 +372,17 @@ void main() {
         color.rgb = mix(physicalFogColor, mix(color.rgb, ambientfogdistancecolor, clamp(fogweight, 0.0, 1.0)),  genericData.data.atmosphere_simple_blend);
 #endif
 
-		// #2 sky dissolve: fade distant clouds toward the actual rendered background (= your
-		// skybox in that exact direction, per-pixel) so they melt into ANY custom sky instead of a
-		// flat atmosphere colour. Uses the cloud's real distance, not the ray-march length.
-		// Tunable: 0.6 = fraction of the max march distance where the dissolve begins.
-		float cloudDist = currentColorData.b; // finalDensityDistance
-		float skyBlend = smoothstep(maxTheoreticalStep * 0.6, maxTheoreticalStep, cloudDist);
-		vec3 cloudColor = mix(currentAccumilation.rgb, color.rgb, skyBlend);
+		// #2 aerial perspective: distant clouds fade toward the actual rendered background (= your
+		// skybox in that exact view direction, per-pixel). PHYSICAL exponential extinction over a
+		// real world-distance scale (independent of the march budget), so it's a smooth continuous
+		// haze from near to far instead of a hard "dissolve ring". Stronger near the horizon, where
+		// the air column through the atmosphere is longer.
+		const float AERIAL_FALLOFF = 100000.0; // world units where haze becomes significant (lower = hazier)
+		float cloudDist = currentColorData.b;  // finalDensityDistance = the cloud's real distance
+		float fade = 1.0 - exp(-cloudDist / AERIAL_FALLOFF);
+		float horizon = 1.0 - clamp(raydirection.y, 0.0, 1.0);
+		fade *= mix(0.6, 1.0, horizon);        // clouds overhead stay clearer; horizon clouds haze more
+		vec3 cloudColor = mix(currentAccumilation.rgb, color.rgb, clamp(fade, 0.0, 1.0));
 
 		color.rgb = mix(color.rgb, cloudColor, density);
 		// color.rgb = vec3(clamp(traveledDistance / maxTheoreticalStep, 0.0, 1.0));
