@@ -7,6 +7,12 @@ SunshineClouds2 Addon has some problems:
 
 This forked repo is meant to solve these problems.
 
+<img width="796" height="466" alt="d330eb7765ef48df51c8286e3c6b48f3" src="https://github.com/user-attachments/assets/587d9093-0244-4ca7-8bb2-fdd073ccf928" />
+
+---
+
+These info below is the README.md of the original version
+
 <img src="https://github.com/Bonkahe/SunshineClouds2/blob/main/githubstuff/Logo.png?raw=true">
 
 # SunshineClouds
