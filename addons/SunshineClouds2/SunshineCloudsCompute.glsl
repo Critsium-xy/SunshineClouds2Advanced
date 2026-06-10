@@ -115,9 +115,9 @@ float HenyeyGreenstein(float g, float costh)
 // (b) backlit forward-scatter "silver lining" constants (hard-coded, tune to taste):
 const float SILVER_FORWARD_G = 0.85; // sharp forward lobe -> bright peak when looking toward the sun
 const float SILVER_BACK_G    = 0.35; // broader secondary lobe so the glow isn't a pinpoint
-const float SILVER_LOBE_MIX  = 0.5;  // 0 = only the broad lobe, 1 = only the sharp lobe
-const float SILVER_INTENSITY = 0.6;  // overall strength of the through-cloud glow
-const float SILVER_PENETRATION = 0.12; // forward-scattered light penetrates deep, so the glow's
+const float SILVER_LOBE_MIX  = 0.65; // 0 = only the broad lobe, 1 = only the sharp lobe
+const float SILVER_INTENSITY = 1.2;  // overall strength of the through-cloud glow
+const float SILVER_PENETRATION = 0.07; // forward-scattered light penetrates deep, so the glow's
                                        // transmittance only "sees" a fraction of the optical depth.
                                        // Also compensates for the cheap coarse shadow march reading
                                        // clouds as thicker. Lower = light punches through more (brighter).
