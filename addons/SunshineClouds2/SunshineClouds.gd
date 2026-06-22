@@ -501,6 +501,9 @@ func _render_callback(effect_callback_type, render_data):
 				return
 			
 			var resscale = int(pow(2.0, float(resolution_scale)))
+			# Skip the render-resolution spatial denoise at Quarter(2)/Eighth(3): the image is already
+			# coarse there so the blur mostly over-softens it. Post pass then reads the resolved buffer.
+			var denoise_enabled := resolution_scale < 2
 			#match resolution_scale:
 				#0: 
 					#resscale = 1
@@ -813,7 +816,7 @@ func _render_callback(effect_callback_type, render_data):
 					prepass_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 					prepass_color_uniform.binding = 1
 					prepass_color_uniform.add_id(linear_sampler_no_repeat)
-					prepass_color_uniform.add_id(accumulation_textures[view * 9 + 7]) # denoised colour (render res)
+					prepass_color_uniform.add_id(accumulation_textures[view * 9 + (7 if denoise_enabled else 1)]) # denoised (idx7), or resolved (idx1) when denoise is skipped
 					postpass_uniforms_array.append(prepass_color_uniform)
 					
 					
@@ -930,11 +933,12 @@ func _render_callback(effect_callback_type, render_data):
 				rd.compute_list_dispatch(taa_list, x_groups, y_groups, 1)
 				rd.compute_list_end()
 
-				var denoise_list = rd.compute_list_begin()
-				rd.compute_list_bind_compute_pipeline(denoise_list, denoise_pipeline)
-				rd.compute_list_bind_uniform_set(denoise_list, uniform_sets[view * 6 + 3], 0)
-				rd.compute_list_dispatch(denoise_list, x_groups, y_groups, 1)
-				rd.compute_list_end()
+				if denoise_enabled:
+					var denoise_list = rd.compute_list_begin()
+					rd.compute_list_bind_compute_pipeline(denoise_list, denoise_pipeline)
+					rd.compute_list_bind_uniform_set(denoise_list, uniform_sets[view * 6 + 3], 0)
+					rd.compute_list_dispatch(denoise_list, x_groups, y_groups, 1)
+					rd.compute_list_end()
 
 				var postpass_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(postpass_list, postpass_pipeline)
