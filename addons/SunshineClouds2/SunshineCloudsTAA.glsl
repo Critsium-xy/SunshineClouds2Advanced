@@ -32,6 +32,13 @@ layout(binding = 9, std140) uniform SceneDataBlock {
 	SceneData prev_data;
 } scene_data_block;
 
+// Luma-weighted reversible tonemap (Karis "tonemap for TAA"): compresses unbounded HDR into [0,1) so the
+// neighbourhood clamp + temporal blend below run in a bounded range. This is what actually removes the
+// HDR fireflies/sparkle (e.g. bright backlit rims near the sun) that a plain HDR clamp/blend leaves,
+// because there the neighbourhood range is enormous and the clamp barely constrains the noisy history.
+vec3 taaTonemap(vec3 c)   { return c / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722))); }
+vec3 taaUntonemap(vec3 c) { return c / max(1.0 - dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-4); }
+
 
 void main() {
 	ivec2 uv = ivec2(gl_GlobalInvocationID.xy);
@@ -55,14 +62,21 @@ void main() {
 	// In noisy-but-static regions neighbours also carry noise, so the AABB is wide and the
 	// clean history survives the clamp (=> temporal smoothing). Where content changed the
 	// AABB no longer contains the stale history, so it gets pulled in (=> no ghosting).
-	vec4 nmin = raw;
-	vec4 nmax = raw;
+	// Colour AABB is built in TONEMAPPED space (bounded [0,1)); alpha stays linear.
+	vec3 raw_tm = taaTonemap(raw.rgb);
+	vec3 nmin_tm = raw_tm;
+	vec3 nmax_tm = raw_tm;
+	float amin = raw.a;
+	float amax = raw.a;
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
 			ivec2 nuv = clamp(uv + ivec2(x, y), ivec2(0), size - ivec2(1));
 			vec4 s = texelFetch(raw_color_image, nuv, 0);
-			nmin = min(nmin, s);
-			nmax = max(nmax, s);
+			vec3 s_tm = taaTonemap(s.rgb);
+			nmin_tm = min(nmin_tm, s_tm);
+			nmax_tm = max(nmax_tm, s_tm);
+			amin = min(amin, s.a);
+			amax = max(amax, s.a);
 		}
 	}
 
@@ -127,9 +141,15 @@ void main() {
 		resolvedColor = raw;
 		resolvedData = vec4(initialdistanceSample, traveledDistance, finalDensityDistance, currentDepthBreak);
 	} else {
-		// Neighbourhood clamp + temporal blend.
-		vec4 clampedHist = clamp(histColor, nmin, nmax);
-		resolvedColor = clampedHist * accumdecay + raw * (1.0 - accumdecay);
+		// Neighbourhood clamp + temporal blend. Colour is done in TONEMAPPED space so bright backlit rims
+		// near the sun can't leave HDR fireflies; alpha stays linear. Inverse-tonemap back to real HDR so the
+		// bilateral/post passes are unaffected (converged, noise-free pixels are preserved exactly).
+		vec3 hist_tm = taaTonemap(histColor.rgb);
+		vec3 clampedHist_tm = clamp(hist_tm, nmin_tm, nmax_tm);
+		vec3 resolved_tm = clampedHist_tm * accumdecay + raw_tm * (1.0 - accumdecay);
+		resolvedColor.rgb = taaUntonemap(resolved_tm);
+		float clampedHistA = clamp(histColor.a, amin, amax);
+		resolvedColor.a = clampedHistA * accumdecay + raw.a * (1.0 - accumdecay);
 		resolvedData.r = mix(histData.r, initialdistanceSample, 1.0 - accumdecay);
 		resolvedData.g = mix(histData.g, traveledDistance, 1.0 - accumdecay);
 		resolvedData.b = mix(histData.b, finalDensityDistance, 1.0 - accumdecay);

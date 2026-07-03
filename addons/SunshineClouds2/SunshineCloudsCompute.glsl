@@ -112,15 +112,9 @@ float HenyeyGreenstein(float g, float costh)
     return (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * costh, 3.0/2.0));
 }
 
-// (b) backlit forward-scatter "silver lining" constants (hard-coded, tune to taste):
-const float SILVER_FORWARD_G = 0.85; // sharp forward lobe -> bright peak when looking toward the sun
-const float SILVER_BACK_G    = 0.35; // broader secondary lobe so the glow isn't a pinpoint
-const float SILVER_LOBE_MIX  = 0.65; // 0 = only the broad lobe, 1 = only the sharp lobe
-const float SILVER_INTENSITY = 1.2;  // overall strength of the through-cloud glow
-const float SILVER_PENETRATION = 0.07; // forward-scattered light penetrates deep, so the glow's
-                                       // transmittance only "sees" a fraction of the optical depth.
-                                       // Also compensates for the cheap coarse shadow march reading
-                                       // clouds as thicker. Lower = light punches through more (brighter).
+// The backlit "silver lining" is now a cheap screen-space sun glow in the post pass (SunshineCloudsPostCompute)
+// instead of a per-sample physical forward-scatter term - the latter multiplied the noisy self-shadow
+// optical depth by a huge forward phase and produced HDR fireflies near the sun that TAA couldn't clean.
 
 bool renderBayer(ivec2 fragCoord, int framecount)
 {
@@ -643,13 +637,24 @@ void main() {
 	vec3 directionalLightSunUpPower[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
 	float totalLightPower = 0.0;
 
+	// Per-light values that are CONSTANT along the view ray - they depend only on the view direction, the
+	// sun direction and the light colour, none of which change per march step. Precompute them ONCE here
+	// instead of re-evaluating these pow-heavy phase functions on every march step inside the lighting loop
+	// below. Output is bit-identical; this only hoists loop-invariant work out of the hottest loop.
+	float lightHgPhase[4] = float[4](0.0, 0.0, 0.0, 0.0);       // main HG phase (view vs sun)
+	vec3 lightSunRadiance[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0)); // (colour*intensity)^2.2
+
 	for (int lightI = 0; lightI < directionalLightCount; lightI++){
 		if (directionalLights[lightI].color.a > 0.0){
-			
+
 			directionalLightSunUpPower[lightI].r = smoothstep(-0.03, 0.07, dot(directionalLights[lightI].direction.xyz, vec3(0.0, 1.0, 0.0)));
 			totalLightPower += directionalLights[lightI].color.a * directionalLightSunUpPower[lightI].r;
 
-			directionalLightSunUpPower[lightI].b = dot(directionalLights[lightI].direction.xyz, raydirection);
+			float costh = dot(directionalLights[lightI].direction.xyz, raydirection);
+			directionalLightSunUpPower[lightI].b = costh;
+
+			lightHgPhase[lightI] = pow(HenyeyGreenstein(genericData.data.anisotropy, costh), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy));
+			lightSunRadiance[lightI] = pow(directionalLights[lightI].color.rgb * directionalLights[lightI].color.a, vec3(2.2));
 		}
 	}
 	
@@ -725,6 +730,15 @@ void main() {
 
 				paintedColor += maskSample.rgb;
 				lightingSamples += 1.0;
+
+				// Occlusion-based shadow LOD: `density` is the opacity already accumulated in FRONT of this
+				// sample (front-to-back march), so once it's substantial this sample is mostly hidden and its
+				// exact self-shadow barely affects the final pixel. Taper the shadow-march step count as that
+				// accumulated opacity rises. Thin/edge samples have low accumulated density -> keep the full
+				// march; only the numerous deep interior samples get the cheap 2-step shadow.
+				const float LIGHTING_TAPER_START = 0.4; // accumulated opacity where the taper begins
+				float occlusionTaper = 1.0 - clamp((density - LIGHTING_TAPER_START) / max(1.0 - LIGHTING_TAPER_START, 1e-3), 0.0, 1.0);
+
 				for (int lightI = 0; lightI < directionalLightCount; lightI++){
 					vec3 sundir = directionalLights[lightI].direction.xyz;
 					float sunUpWeight = directionalLightSunUpPower[lightI].r;
@@ -735,25 +749,21 @@ void main() {
 					if (directionalLights[lightI].color.a < 0.001) { continue; }
 
 					int thislightingStepCount = min(int(directionalLights[lightI].direction.w), lightingStepCount);
-					float henyeygreenstein =  pow(HenyeyGreenstein(genericData.data.anisotropy, directionalLightSunUpPower[lightI].b), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy)); 
+					thislightingStepCount = max(int(mix(2.0, float(thislightingStepCount), occlusionTaper)), 2); // occlusion-based shadow LOD
+					float henyeygreenstein = lightHgPhase[lightI]; // hoisted: constant along the ray
 					float densitySample = sampleLighting(thislightingStepCount, curPos, extralargeNoisePos, largeNoisePos, mediumNoisePos, smallNoisePos, sundir, densityMultiplier * lightingdensityMultiplier, sunUpWeight, lightingStepDistance, cloudceiling, cloudfloor, extralargenoiseScale, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod);
-					float opticalDepthToSun = densitySample; // raw optical depth toward the sun, reused for the silver lining (no extra march)
 					densitySample = BeersLaw(lightingStepDistance, densitySample * henyeygreenstein);
 					//densitySample = Powder(lightingStepDistance, densitySample);
 					float thisStepLightingWeight = (pow(densitySample, lightingSharpness)) * sunUpWeight;
-					
 
-					vec3 sunRadiance = pow(directionalLights[lightI].color.rgb * directionalLights[lightI].color.a, vec3(2.2));
+
+					vec3 sunRadiance = lightSunRadiance[lightI]; // hoisted
 					lightColor.rgb += sunRadiance * pow(thisStepLightingWeight, 2.2) * powderEffect;
 
-					// (b) backlit "silver lining": dual-lobe forward in-scatter. Peaks when the view ray
-					// looks toward the sun AND the sun still penetrates (low optical depth = thin/backlit
-					// edges). Deliberately NOT multiplied by powderEffect, so those edges glow instead of
-					// being darkened. Reuses opticalDepthToSun, so no extra shadow march.
-					float costh = directionalLightSunUpPower[lightI].b;
-					float forwardPhase = mix(HenyeyGreenstein(SILVER_BACK_G, costh), HenyeyGreenstein(SILVER_FORWARD_G, costh), SILVER_LOBE_MIX);
-					float sunTransmittance = BeersLaw(lightingStepDistance, opticalDepthToSun * SILVER_PENETRATION);
-					lightColor.rgb += sunRadiance * (forwardPhase * sunTransmittance * SILVER_INTENSITY * sunUpWeight);
+					// The old per-sample physical "silver lining" (forward-scatter glow through backlit edges)
+					// was removed here: it multiplied the noisy self-shadow optical depth by a huge forward
+					// phase, producing HDR fireflies near the sun that TAA couldn't clean. It's replaced by a
+					// cheap, noise-free screen-space sun glow in the post pass (see SunshineCloudsPostCompute).
 					directionalLightSunUpPower[lightI].g += directionalLights[lightI].color.a * thisStepLightingWeight;
 					// if (thislightingStepCount > 0){
 					// 	float henyeygreenstein =  pow(HenyeyGreenstein(genericData.data.anisotropy, directionalLightSunUpPower[lightI].b), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy)); 

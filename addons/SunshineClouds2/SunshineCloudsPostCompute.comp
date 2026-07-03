@@ -387,6 +387,25 @@ void main() {
 		vec3 cloudColor = mix(currentAccumilation.rgb, haze, clamp(fade, 0.0, 1.0));
 
 		color.rgb = mix(color.rgb, cloudColor, density);
+
+		// Screen-space sun glow through clouds - a cheap, noise-free "silver lining". A smooth "bright ->
+		// dark circle" centred on the sun (the forward-scatter lobe is essentially a radial angular falloff),
+		// masked so it only lights the cloud, and weighted by the cloud's OWN brightness so lit (sun-facing)
+		// edges glow while shadowed parts don't. Replaces the old per-sample physical forward-scatter term,
+		// which multiplied the noisy self-shadow optical depth by a huge phase and produced HDR fireflies.
+		const float GLOW_INTENSITY = 1.6;    // overall strength
+		const float GLOW_SHARPNESS = 10.7;   // higher = tighter circle hugging the sun
+		const float GLOW_EDGE_BIAS = 0.6;    // 0 = glow whole cloud near sun, 1 = only translucent edges
+		const float GLOW_COLOR_WEIGHT = 0.8; // 0 = ignore cloud brightness, 1 = fully proportional to it
+		vec3 glowSunDir = directionalLights[0].direction.xyz;
+		float glowCos = clamp(dot(raydirection, glowSunDir), 0.0, 1.0);
+		float glowSunUp = smoothstep(-0.1, 0.2, glowSunDir.y);                             // fade out as the sun sets
+		float glowRadial = pow(glowCos, GLOW_SHARPNESS);                                   // bright -> dark circle
+		float glowMask = mix(density, density * (1.0 - density) * 4.0, GLOW_EDGE_BIAS);    // whole-cloud vs edge
+		float glowCloudLuma = dot(currentAccumilation.rgb, vec3(0.2126, 0.7152, 0.0722));  // cloud's own lit brightness
+		float glow = glowRadial * glowMask * GLOW_INTENSITY * glowSunUp * mix(1.0, glowCloudLuma, GLOW_COLOR_WEIGHT);
+		vec3 glowColor = pow(directionalLights[0].color.rgb * directionalLights[0].color.a, vec3(2.2)); // linear sun colour
+		color.rgb += glowColor * glow;
 		// color.rgb = vec3(clamp(traveledDistance / maxTheoreticalStep, 0.0, 1.0));
 
 		if (debugCollisions){
