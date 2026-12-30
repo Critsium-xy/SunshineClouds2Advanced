@@ -1,3 +1,11 @@
 # Godot 4+ specific ignores
 .godot/
 /android/
+
+# Exported binaries
+*.exe
+*.pck
+
+# IDE / debug artifacts
+.vs/
+imgui.ini

@@ -1,3 +1,7 @@
+# SunshineClouds2Advanced
+
+An optimized fork of [SunshineClouds2](https://github.com/Bonkahe/SunshineClouds2) by David House (Bonkahe).
+
 SunshineClouds2 Addon has some problems:
 
 1. Performance not good enough
@@ -11,7 +15,7 @@ This forked repo is meant to solve these problems.
 
 ---
 
-These info below is the README.md of the original version
+These info below is the README.md of the original version ([Bonkahe/SunshineClouds2](https://github.com/Bonkahe/SunshineClouds2)):
 
 <img src="https://github.com/Bonkahe/SunshineClouds2/blob/main/githubstuff/Logo.png?raw=true">
 
@@ -67,5 +71,9 @@ Thank you so much to all the wonderful people who support me.
 * When shadow cookies are available (A pr is currently live with someone working on this in the Godot repo, I will pursue this whenever they get it merged)
 
 
-## License
-This plugin has been released under the [MIT License](https://github.com/Bonkahe/SunshineClouds2/blob/main/LICENSE).
+## License & Attribution
+This project is released under the [MIT License](./LICENSE).
+
+* Original plugin: [SunshineClouds2](https://github.com/Bonkahe/SunshineClouds2) — Copyright (c) 2025 David House (Bonkahe), licensed under the MIT License.
+* Optimizations & modifications: Copyright (c) 2026 Critsium-xy, licensed under the MIT License.
+* Editor dock SVG icons (`addons/SunshineClouds2/Dock/Icons/`): [Font Awesome Free 6.7.2](https://fontawesome.com/license/free) by Fonticons, Inc., licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
