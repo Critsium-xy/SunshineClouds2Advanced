@@ -13,6 +13,8 @@
 [ext_resource type="RDShaderFile" uid="uid://crfpk8ta4qxsk" path="res://addons/SunshineClouds2/SunshineCloudsPreCompute.glsl" id="9_penpr"]
 [ext_resource type="Script" uid="uid://dnblgqynq1t7l" path="res://addons/SunshineClouds2/SunshineClouds.gd" id="10_re0u6"]
 [ext_resource type="NoiseTexture3D" uid="uid://bnck2kxeg5bkg" path="res://addons/SunshineClouds2/NoiseTextures/SmallScaleNoise.tres" id="11_6b1a5"]
+[ext_resource type="RDShaderFile" uid="uid://cxi3ekhkee8w2" path="res://addons/SunshineClouds2/SunshineCloudsTAA.glsl" id="12_taa01"]
+[ext_resource type="RDShaderFile" uid="uid://dqip5sfgluf3m" path="res://addons/SunshineClouds2/SunshineCloudsDenoise.glsl" id="13_den01"]
 
 [sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_unbdf"]
 sky_horizon_color = Color(0.662243, 0.671743, 0.686743, 1)
@@ -41,6 +43,8 @@ access_resolved_depth = true
 needs_motion_vectors = true
 needs_normal_roughness = false
 script = ExtResource("10_re0u6")
+atmosphere_color = Color(0.662243, 0.671743, 0.686743, 1)
+accumulation_decay = 0.85
 dither_noise = ExtResource("3_6wvml")
 height_gradient = ExtResource("5_tq3dl")
 extra_large_noise_patterns = ExtResource("4_2j4np")
@@ -48,8 +52,12 @@ large_scale_noise = ExtResource("6_mnubm")
 medium_scale_noise = ExtResource("7_f1cuh")
 small_scale_noise = ExtResource("11_6b1a5")
 curl_noise = ExtResource("2_uu0np")
+blur_power = 1.0
+blur_quality = 1.0
 pre_pass_compute_shader = ExtResource("9_penpr")
 compute_shader = ExtResource("1_0jtrb")
+taa_compute_shader = ExtResource("12_taa01")
+denoise_compute_shader = ExtResource("13_den01")
 post_pass_compute_shader = ExtResource("8_4bu1u")
 wind_direction = Vector3(2, 0, 2)
 directional_lights_data = Array[Vector4]([Vector4(0.41753477, 0.55014515, -0.7231909, 32), Vector4(1, 1, 1, 1)])

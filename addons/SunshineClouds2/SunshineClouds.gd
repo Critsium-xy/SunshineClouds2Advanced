@@ -42,7 +42,7 @@ class_name SunshineCloudsGD
 @export_subgroup("Performance")
 @export var max_step_count : float = 300
 @export var max_lighting_steps : float = 32
-@export_enum("Native","Half","Quarter","Eighth") var resolution_scale = 1:
+@export_enum("Native","Half","Quarter","Eighth") var resolution_scale : int = 1:
 	get:
 		return resolution_scale
 	set(value):
@@ -63,8 +63,8 @@ class_name SunshineCloudsGD
 @export_group("Advanced Settings")
 @export_subgroup("Visuals")
 @export_range(0, 1000) var dither_speed : float = 15.111
-@export_range(0, 20) var blur_power : float = 2.0
-@export_range(0, 6) var blur_quality : float = 1.0
+@export_range(0, 1) var blur_power : float = 1.0
+@export_range(1, 3, 1) var blur_quality : float = 1.0
 
 @export_subgroup("Reflections")
 @export var reflections_globalshaderparam : String = ""
@@ -81,6 +81,8 @@ class_name SunshineCloudsGD
 @export_group("Compute Shaders")
 @export var pre_pass_compute_shader : RDShaderFile
 @export var compute_shader : RDShaderFile
+@export var taa_compute_shader : RDShaderFile
+@export var denoise_compute_shader : RDShaderFile
 @export var post_pass_compute_shader : RDShaderFile
 
 @export_group("Internal Use")
@@ -387,7 +389,8 @@ func initialize_compute():
 		return
 
 
-	var taa_compute_shader : RDShaderFile = ResourceLoader.load("res://addons/SunshineClouds2/SunshineCloudsTAA.glsl")
+	if not taa_compute_shader:
+		taa_compute_shader = ResourceLoader.load("res://addons/SunshineClouds2/SunshineCloudsTAA.glsl")
 	if not taa_compute_shader:
 		enabled = false
 		printerr("TAA Shader not found on load.")
@@ -404,7 +407,8 @@ func initialize_compute():
 		return
 
 
-	var denoise_compute_shader : RDShaderFile = ResourceLoader.load("res://addons/SunshineClouds2/SunshineCloudsDenoise.glsl")
+	if not denoise_compute_shader:
+		denoise_compute_shader = ResourceLoader.load("res://addons/SunshineClouds2/SunshineCloudsDenoise.glsl")
 	if not denoise_compute_shader:
 		enabled = false
 		printerr("Denoise Shader not found on load.")
@@ -503,7 +507,7 @@ func _render_callback(effect_callback_type, render_data):
 			var resscale = int(pow(2.0, float(resolution_scale)))
 			# Skip the render-resolution spatial denoise at Quarter(2)/Eighth(3): the image is already
 			# coarse there so the blur mostly over-softens it. Post pass then reads the resolved buffer.
-			var denoise_enabled := resolution_scale < 2
+			var denoise_enabled : bool = resolution_scale < 2
 			#match resolution_scale:
 				#0: 
 					#resscale = 1
@@ -559,14 +563,14 @@ func _render_callback(effect_callback_type, render_data):
 					blankImageData16.resize(new_size.x * new_size.y * 4 * 2)
 					
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
-					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
+					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16])) # idx 1: resolved_color (rgba16f)
 					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16]))
 					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16]))
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
 					
 					#reflections
-					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData]))
+					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16])) # idx 6: reflections (rgba16f)
 
 					# raw current-frame buffers (pass 1 writes, TAA pass samples with a neighbourhood)
 					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16])) # idx 7: raw_color

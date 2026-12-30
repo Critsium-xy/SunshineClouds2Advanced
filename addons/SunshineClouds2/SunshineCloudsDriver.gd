@@ -187,8 +187,9 @@ func clouds_res_added():
 				env.compositor.compositor_effects = [clouds_resource]
 			else:
 				var effects = env.compositor.compositor_effects
-				effects.append(clouds_resource)
-				env.compositor.compositor_effects = effects
+				if not effects.has(clouds_resource):
+					effects.append(clouds_resource)
+					env.compositor.compositor_effects = effects
 
 func recursively_find_env(thisNode: Node) -> WorldEnvironment:
 	for child in thisNode.get_children():
