@@ -6,33 +6,33 @@ class_name SunshineCloudsGD
 
 
 @export_group("Basic Settings")
-@export_range(0, 1) var clouds_coverage : float = 0.874
+@export_range(0, 1) var clouds_coverage : float = 0.781
 @export_range(0, 20) var clouds_density : float = 0.14
 @export_range(0, 2) var atmospheric_density : float = 0.503
 @export_range(0, 10) var lighting_density : float = 0.982
-@export_range(0, 1) var fog_effect_ground : float = 1.0
+@export_range(0, 1) var fog_effect_ground : float = 0.0
 @export_range(0, 1) var use_environment_fog : float = 0.0
 
 @export_subgroup("Colors")
 @export_range(0, 1) var clouds_anisotropy : float = 0.16
 @export_range(0, 1) var clouds_powder : float = 0.5
 @export var cloud_ambient_color : Color = Color(0.761, 0.784, 0.824, 1.0)
-@export var cloud_ambient_tint : Color = Color(0.133, 0.2, 0.243, 1.0)
+@export var cloud_ambient_tint : Color = Color(0.0647, 0.106, 0.134, 1.0)
 
-@export var atmosphere_color : Color = Color(1.0, 1.0, 1.0, 1.0)
+@export var atmosphere_color : Color = Color(0.244, 0.311, 0.33, 1.0)
 @export var sampled_environment_fog_color : Color = Color(0.518, 0.553, 0.608, 1.0)
-@export var ambient_occlusion_color : Color = Color(1.0, 0.0, 0.0, 1.0)
+@export var ambient_occlusion_color : Color = Color(0.0035, 0.0208, 0.35, 1.0)
 
 @export_subgroup("Structure")
-@export_range(0, 1) var accumulation_decay : float = 0.7
-@export_range(100, 1000000) var extra_large_noise_scale : float = 320000.0
+@export_range(0, 1) var accumulation_decay : float = 0.95
+@export_range(100, 1000000) var extra_large_noise_scale : float = 220000.0
 @export_range(100, 500000) var large_noise_scale : float = 120000.0
 @export_range(100, 100000) var medium_noise_scale : float = 20000.0
 @export_range(100, 10000) var small_noise_scale : float = 8500
-@export_range(0, 2) var clouds_sharpness : float = 0.746
-@export_range(0, 3) var clouds_detail_power : float = 1.075
+@export_range(0, 2) var clouds_sharpness : float = 0.735
+@export_range(0, 3) var clouds_detail_power : float = 0.45
 @export_range(0, 50000) var curl_noise_strength : float = 4500.0
-@export_range(0, 2) var lighting_sharpness : float = 0.38
+@export_range(0, 2) var lighting_sharpness : float = 0.25
 @export_range(0, 1) var wind_swept_range : float = 0.54
 @export_range(0, 5000) var wind_swept_strength : float = 0.0
 
