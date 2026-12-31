@@ -342,13 +342,13 @@ void main() {
 		}
 		density *= smoothstep(minstep, minstep * 2.0, linear_depth);
 		density = mix(density, 0.0, lerp);
-		float groundLinearFade = mix(smoothstep(maxTheoreticalStep, maxTheoreticalStep, linear_depth), 1.0, genericData.data.fogEffectGround);
+		float groundLinearFade = mix(smoothstep(maxTheoreticalStep, maxTheoreticalStep, linear_depth), 1.0, 0.0);
 
 		vec4 color = texelFetchMSAA(input_screen_image, uv, sampleIdx);
 
 #if 0 // cloud's own atmospheric scattering disabled - the sky dissolve (#2) blends clouds into the real skybox
 		vec3 ambientfogdistancecolor = genericData.data.ambientfogdistancecolor.rgb * genericData.data.ambientfogdistancecolor.a;
-		float atmosphericDensity = genericData.data.atmospheric_density;
+		float atmosphericDensity = 0.0;
 		float directionalLightCount = genericData.data.directionalLightsCount;
 
         vec3 physicalFogColor = color.rgb;
@@ -380,11 +380,11 @@ void main() {
 		// viewed from above the cloud layer. PHYSICAL exponential extinction over a real world-distance
 		// scale (independent of the march budget) = smooth haze near->far; stronger near the horizon
 		// where the air column is longer.
-		const float AERIAL_FALLOFF = 100000.0; // world units where haze becomes significant (lower = hazier)
+		float aerialFalloff = genericData.data.aerial_falloff; // world units (<= 0 disables aerial haze; lower = hazier)
 		float cloudDist = currentColorData.b;  // finalDensityDistance = the cloud's real distance
-		float fade = 1.0 - exp(-cloudDist / AERIAL_FALLOFF);
+		float fade = (aerialFalloff > 0.0) ? (1.0 - exp(-cloudDist / aerialFalloff)) : 0.0;
 		float horizon = 1.0 - clamp(raydirection.y, 0.0, 1.0);
-		fade *= mix(0.6, 1.0, horizon);        // clouds overhead stay clearer; horizon clouds haze more
+		fade *= mix(0.25, 1.0, horizon);       // clouds overhead stay clearer; horizon clouds haze more
 		vec3 haze = genericData.data.ambientfogdistancecolor.rgb; // controlled haze colour (atmosphere_color)
 		vec3 cloudColor = mix(currentAccumilation.rgb, haze, clamp(fade, 0.0, 1.0));
 
@@ -394,10 +394,10 @@ void main() {
 		// dark circle" centred on each directional light (sun by day, moon by night), masked so it only
 		// lights the cloud and weighted by the cloud's own brightness so lit edges glow while shadowed
 		// interiors stay dark. Replaces the old per-sample forward-scatter term that produced HDR fireflies.
-		const float GLOW_INTENSITY = 2.5;    // overall strength
+		const float GLOW_INTENSITY = 1.6;    // overall strength
 		const float GLOW_SHARPNESS = 20.0;   // higher = tighter circle hugging the light
-		const float GLOW_EDGE_BIAS = 0.6;    // 0 = glow whole cloud near light, 1 = only translucent edges
-		const float GLOW_COLOR_WEIGHT = 0.8; // 0 = ignore cloud brightness, 1 = fully proportional to it
+		const float GLOW_EDGE_BIAS = 0.92;   // 0 = glow whole cloud near light, 1 = only translucent edges
+		const float GLOW_COLOR_WEIGHT = 0.85; // 0 = ignore cloud brightness, 1 = fully proportional to it
 		float glowMask = mix(density, density * (1.0 - density) * 4.0, GLOW_EDGE_BIAS);
 		float glowCloudLuma = dot(currentAccumilation.rgb, vec3(0.2126, 0.7152, 0.0722));
 		float glowBase = glowMask * GLOW_INTENSITY * mix(1.0, glowCloudLuma, GLOW_COLOR_WEIGHT);

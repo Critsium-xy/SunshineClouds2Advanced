@@ -6,25 +6,25 @@ class_name SunshineCloudsGD
 
 
 @export_group("Basic Settings")
-@export_range(0, 1) var clouds_coverage : float = 0.781
+@export_range(0, 1) var clouds_coverage : float = 0.861
 @export_range(0, 20) var clouds_density : float = 0.14
-@export_range(0, 2) var atmospheric_density : float = 0.503
+## Aerial-perspective e-folding distance (world units): lower = hazier, higher = clearer, 0 = disabled.
+@export_range(0.0, 500000.0, 100.0, "or_greater") var aerial_falloff : float = 500000.0
 @export_range(0, 10) var lighting_density : float = 0.982
-@export_range(0, 1) var fog_effect_ground : float = 0.0
 @export_range(0, 1) var use_environment_fog : float = 0.0
 
 @export_subgroup("Colors")
 @export_range(0, 1) var clouds_anisotropy : float = 0.16
-@export_range(0, 1) var clouds_powder : float = 0.5
+@export_range(0, 1) var clouds_powder : float = 0.6
 @export var cloud_ambient_color : Color = Color(0.761, 0.784, 0.824, 1.0)
-@export var cloud_ambient_tint : Color = Color(0.0647, 0.106, 0.134, 1.0)
+@export var cloud_ambient_tint : Color = Color(0.0694, 0.0991, 0.134, 1.0)
 
 @export var atmosphere_color : Color = Color(0.244, 0.311, 0.33, 1.0)
 @export var sampled_environment_fog_color : Color = Color(0.518, 0.553, 0.608, 1.0)
-@export var ambient_occlusion_color : Color = Color(0.0035, 0.0208, 0.35, 1.0)
+@export var ambient_occlusion_color : Color = Color(0.0348, 0.0198, 0.11, 1.0)
 
 @export_subgroup("Structure")
-@export_range(0, 1) var accumulation_decay : float = 0.95
+@export_range(0, 1) var accumulation_decay : float = 0.925
 @export_range(100, 1000000) var extra_large_noise_scale : float = 220000.0
 @export_range(100, 500000) var large_noise_scale : float = 120000.0
 @export_range(100, 100000) var medium_noise_scale : float = 20000.0
@@ -32,7 +32,7 @@ class_name SunshineCloudsGD
 @export_range(0, 2) var clouds_sharpness : float = 0.735
 @export_range(0, 3) var clouds_detail_power : float = 0.45
 @export_range(0, 50000) var curl_noise_strength : float = 4500.0
-@export_range(0, 2) var lighting_sharpness : float = 0.25
+@export_range(0, 2) var lighting_sharpness : float = 0.2
 @export_range(0, 1) var wind_swept_range : float = 0.54
 @export_range(0, 5000) var wind_swept_strength : float = 0.0
 
@@ -526,9 +526,9 @@ func _render_callback(effect_callback_type, render_data):
 				return
 			
 			var resscale = int(pow(2.0, float(resolution_scale)))
-			# Skip the render-resolution spatial denoise at Quarter(2)/Eighth(3): the image is already
-			# coarse there so the blur mostly over-softens it. Post pass then reads the resolved buffer.
-			var denoise_enabled : bool = resolution_scale < 2
+			# Run the render-resolution spatial denoise at all scales (including Quarter/Eighth);
+			# set blur_power = 0.0 to bypass filtering without rebuilding uniform sets.
+			var denoise_enabled : bool = true
 			#match resolution_scale:
 				#0: 
 					#resscale = 1
@@ -1162,7 +1162,7 @@ func update_matrices(camera_tr, view_proj, new_size: Vector2i):
 	general_data.encode_float(idx, detail_clouds_position.x); idx += 4
 	general_data.encode_float(idx, detail_clouds_position.y); idx += 4
 	general_data.encode_float(idx, detail_clouds_position.z); idx += 4
-	general_data.encode_float(idx, atmospheric_density); idx += 4
+	general_data.encode_float(idx, aerial_falloff); idx += 4
 
 	general_data.encode_float(idx, cloud_ambient_color.r * cloud_ambient_tint.r); idx += 4
 	general_data.encode_float(idx, cloud_ambient_color.g * cloud_ambient_tint.g); idx += 4
@@ -1201,7 +1201,7 @@ func update_matrices(camera_tr, view_proj, new_size: Vector2i):
 	
 	general_data.encode_float(idx, wind_direction.x); idx += 4
 	general_data.encode_float(idx, wind_direction.z); idx += 4
-	general_data.encode_float(idx, fog_effect_ground); idx += 4
+	general_data.encode_float(idx, 0.0); idx += 4 # reserved (was fog_effect_ground)
 	general_data.encode_float(idx, positionQueries.size()); idx += 4
 	
 	general_data.encode_float(idx, float(point_lights_data.size()) / 2.0); idx += 4

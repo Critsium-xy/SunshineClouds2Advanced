@@ -240,14 +240,14 @@ func retrieve_texture_data():
 				var light = tracked_directional_lights[i]
 				var look_dir = light.global_transform.basis.z.normalized()
 				clouds_resource.directional_lights_data.append(Vector4(look_dir.x, look_dir.y, look_dir.z, tracked_directional_light_shadow_steps[i]))
-				clouds_resource.directional_lights_data.append(Vector4(light.light_color.r, light.light_color.g, light.light_color.b, round(light.light_color.a * light.light_energy * directional_light_power_multiplier * 10.0) / 10.0))
+				clouds_resource.directional_lights_data.append(Vector4(light.light_color.r, light.light_color.g, light.light_color.b, light.light_color.a * light.light_energy * directional_light_power_multiplier))
 		
 		for i in range(tracked_point_lights.size()):
 			if tracked_point_lights[i] != null:
 				var light = tracked_point_lights[i]
 				var light_pos = light.global_position
 				clouds_resource.point_lights_data.append(Vector4(light_pos.x, light_pos.y, light_pos.z, light.omni_range))
-				clouds_resource.point_lights_data.append(Vector4(light.light_color.r, light.light_color.g, light.light_color.b, round(light.light_color.a * light.light_energy * point_light_power_multiplier * 10.0) / 10.0))
+				clouds_resource.point_lights_data.append(Vector4(light.light_color.r, light.light_color.g, light.light_color.b, light.light_color.a * light.light_energy * point_light_power_multiplier))
 		
 		
 		for i in range(tracked_point_effectors.size()):
@@ -288,6 +288,7 @@ func count_valid_entries(tracked : Array) -> int:
 	return valid
 
 const LIGHT_DIRECTION_EPSILON := 0.000001
+const LIGHT_INTENSITY_EPSILON := 0.0001
 
 func direction_light_data_changed(light : DirectionalLight3D, shadowCount : int, dirData : Vector4, colorData : Vector4):
 	var look_dir : Vector3 = light.global_transform.basis.z.normalized()
@@ -298,7 +299,7 @@ func direction_light_data_changed(light : DirectionalLight3D, shadowCount : int,
 		or light.light_color.r != colorData.x \
 		or light.light_color.g != colorData.y \
 		or light.light_color.b != colorData.z \
-		or round(light.light_color.a * light.light_energy * directional_light_power_multiplier * 10.0) / 10.0 != round(colorData.w * 10.0) / 10.0
+		or absf(light.light_color.a * light.light_energy * directional_light_power_multiplier - colorData.w) > LIGHT_INTENSITY_EPSILON
 
 
 func point_light_data_changed(light : OmniLight3D, dirData : Vector4, colorData : Vector4):
@@ -309,7 +310,7 @@ func point_light_data_changed(light : OmniLight3D, dirData : Vector4, colorData 
 		or light.light_color.r != colorData.x \
 		or light.light_color.g != colorData.y \
 		or light.light_color.b != colorData.z \
-		or round(light.light_color.a * light.light_energy * point_light_power_multiplier * 10.0) / 10.0 != round(colorData.w * 10.0) / 10.0
+		or absf(light.light_color.a * light.light_energy * point_light_power_multiplier - colorData.w) > LIGHT_INTENSITY_EPSILON
 
 func point_effector_data_changed(node : SunshineCloudsEffector, dirData : Vector4, colorData : Vector4):
 	return node.global_position.x != dirData.x \

@@ -342,7 +342,7 @@ struct GenericData{
 	float lighting_step_distance;
 
 	vec3 smallnoiseposition;
-	float atmospheric_density;
+	float aerial_falloff;
 
 	vec4 ambientLightColor;
 	vec4 ambientGroundLightColor;
@@ -369,7 +369,7 @@ struct GenericData{
 	float curlPower;
 
 	vec2 WindDirection;
-	float fogEffectGround;
+	float _reserved0; // freed: was fogEffectGround (only fed disabled scattering)
 	float samplePointsCount;
 
 	float pointLightsCount;

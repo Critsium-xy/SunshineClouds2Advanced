@@ -276,7 +276,10 @@ float sampleLighting(
 
 			// Self-shadow march uses the cheap large-scale-only sample: shadows don't need the
 			// medium/small erosion or curl, so this cuts ~half the texture fetches in the hottest loop.
-			thisDensity = sampleSceneCoarse(largeNoisePos, curPos, cloudceiling, cloudfloor, extraLargeShape, largenoisescale, coverage, lod) * densityMultiplier * eachStepWeight;
+			// Coarse returns the un-eroded shape (~2x denser than eroded sampleScene), so
+			// SHADOW_COARSE_COMPENSATION scales it back to keep the lighting baseline aligned.
+			const float SHADOW_COARSE_COMPENSATION = 0.5;
+			thisDensity = sampleSceneCoarse(largeNoisePos, curPos, cloudceiling, cloudfloor, extraLargeShape, largenoisescale, coverage, lod) * densityMultiplier * eachStepWeight * SHADOW_COARSE_COMPENSATION;
 			// if (thisDensity <= 0.0){
 			// 	break;
 			// }
@@ -471,7 +474,7 @@ void main() {
     vec3 totalMie = vec3(0,0,0);
 	float iOdRlh = 0.0;
     float iOdMie = 0.0;
-	float atmosphericDensity = genericData.data.atmospheric_density;
+	float atmosphericDensity = 0.0; // built-in Rayleigh/Mie scattering disabled; slot reused for aerial_falloff
 
 	const float atmosphericHeight = 40000.0;
 	const vec3 RayleighScatteringCoef = vec3(5.5e-6, 13.0e-6, 22.4e-6);
