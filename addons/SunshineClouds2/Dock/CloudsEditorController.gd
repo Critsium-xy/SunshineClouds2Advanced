@@ -34,6 +34,9 @@ var driver : SunshineCloudsDriverGD
 var currentRoot : Node
 
 var currentDrawingMask : RID = RID()
+# The clouds resource currently sampling currentDrawingMask (may differ from driver's
+# after a scene switch), so the mask can be unhooked before it is freed.
+var maskTargetResource : SunshineCloudsGD
 
 enum DRAWINGMODE {none, weight, color, setValue}
 
@@ -65,8 +68,10 @@ func _enter_tree() -> void:
 	drawScale = DefaultBrushSize
 
 func _notification(what):
-	if what == NOTIFICATION_PREDELETE and is_instance_valid(self):
-		RenderingServer.call_on_render_thread(ClearCompute)
+	if what == NOTIFICATION_PREDELETE:
+		# Called directly: a callable bound to an object that is being deleted must not
+		# be routed through call_on_render_thread (it gets dropped, leaking everything).
+		ClearCompute()
 
 func _process(delta: float) -> void:
 	
@@ -317,6 +322,7 @@ func InitializeCompute():
 	
 	if (driver != null && driver.clouds_resource != null):
 		driver.clouds_resource.update_mask(currentDrawingMask)
+		maskTargetResource = driver.clouds_resource
 	
 	var mask_uniform = RDUniform.new()
 	mask_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
@@ -334,8 +340,12 @@ func ClearCompute():
 		shader = RID()
 		
 		if currentDrawingMask.is_valid():
+			# Unhook the clouds first so they do not keep binding a freed texture RID.
+			if maskTargetResource != null and maskTargetResource.maskDrawnRid == currentDrawingMask:
+				maskTargetResource.update_mask(RID())
 			rd.free_rid(currentDrawingMask)
 		currentDrawingMask = RID()
+		maskTargetResource = null
 
 func ExecuteCompute(delta : float, setvalue : bool, setvalueColor : Color):
 	if (!computeEnabled):

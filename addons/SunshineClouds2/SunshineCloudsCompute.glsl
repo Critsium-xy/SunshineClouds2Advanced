@@ -508,6 +508,10 @@ void main() {
 	float densityMultiplier = genericData.data.cloud_density;
 	float sharpness = clamp(1.0 - genericData.data.cloud_sharpness, 0.001, 1.0) * 2.0;
 	float lightingSharpness = genericData.data.cloud_lighting_sharpness;
+	// Fold pow(pow(d, lightingSharpness) * sunUpWeight, 2.2) into a single pow() per light per dense
+	// step: lightingSharpnessGamma handles the density exponent, while pow(sunUpWeight, 2.2) is
+	// folded into lightSunRadiance below.
+	float lightingSharpnessGamma = lightingSharpness * 2.2;
 	float smallNoiseMultiplier = genericData.data.small_noise_strength;
 
 	float coverage = genericData.data.cloud_coverage * 1.01;
@@ -654,7 +658,10 @@ void main() {
 			directionalLightSunUpPower[lightI].b = costh;
 
 			lightHgPhase[lightI] = pow(HenyeyGreenstein(genericData.data.anisotropy, costh), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy));
-			lightSunRadiance[lightI] = pow(directionalLights[lightI].color.rgb * directionalLights[lightI].color.a, vec3(2.2));
+			// pow(sunUpWeight, 2.2) folded in - see lightingSharpnessGamma. Both factors are constant
+			// along the ray, so the whole per-light radiance is now a single hoisted vec3.
+			lightSunRadiance[lightI] = pow(directionalLights[lightI].color.rgb * directionalLights[lightI].color.a, vec3(2.2))
+				* pow(directionalLightSunUpPower[lightI].r, 2.2);
 		}
 	}
 	
@@ -754,17 +761,14 @@ void main() {
 					float densitySample = sampleLighting(thislightingStepCount, curPos, extralargeNoisePos, largeNoisePos, mediumNoisePos, smallNoisePos, sundir, densityMultiplier * lightingdensityMultiplier, sunUpWeight, lightingStepDistance, cloudceiling, cloudfloor, extralargenoiseScale, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod);
 					densitySample = BeersLaw(lightingStepDistance, densitySample * henyeygreenstein);
 					//densitySample = Powder(lightingStepDistance, densitySample);
-					float thisStepLightingWeight = (pow(densitySample, lightingSharpness)) * sunUpWeight;
 
-
-					vec3 sunRadiance = lightSunRadiance[lightI]; // hoisted
-					lightColor.rgb += sunRadiance * pow(thisStepLightingWeight, 2.2) * powderEffect;
+					vec3 sunRadiance = lightSunRadiance[lightI]; // hoisted, includes pow(sunUpWeight, 2.2)
+					lightColor.rgb += sunRadiance * pow(densitySample, lightingSharpnessGamma) * powderEffect;
 
 					// The old per-sample physical "silver lining" (forward-scatter glow through backlit edges)
 					// was removed here: it multiplied the noisy self-shadow optical depth by a huge forward
 					// phase, producing HDR fireflies near the sun that TAA couldn't clean. It's replaced by a
 					// cheap, noise-free screen-space sun glow in the post pass (see SunshineCloudsPostCompute).
-					directionalLightSunUpPower[lightI].g += directionalLights[lightI].color.a * thisStepLightingWeight;
 					// if (thislightingStepCount > 0){
 					// 	float henyeygreenstein =  pow(HenyeyGreenstein(genericData.data.anisotropy, directionalLightSunUpPower[lightI].b), mix(1.0, 2.0, 1.0 - genericData.data.anisotropy)); 
 					// 	float densitySample = sampleLighting(thislightingStepCount, curPos, extralargeNoisePos, largeNoisePos, mediumNoisePos, smallNoisePos, sundir, densityMultiplier * lightingdensityMultiplier, sunUpWeight, lightingStepDistance, ceilingSample, cloudfloor, extralargenoiseScale, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod);
@@ -826,7 +830,11 @@ void main() {
 				}
 				
 				if (aobase.a > 0.0){
-					ambient += sampleScene(largeNoisePos, mediumNoisePos, smallNoisePos, curPos + vec3(0.0, 1.0, 0.0) * minstep, cloudceiling, cloudfloor, maskSample.a, largenoiseScale, mediumnoiseScale, smallnoiseScale, coverage, smallNoiseMultiplier, curlPower, curLod, true) * densityMultiplier * lightingdensityMultiplier ;
+					// Upward ambient-occlusion probe uses the cheap coarse sample (2 fetches instead of 4):
+					// small/medium erosion detail averages out in a vertical occlusion term anyway.
+					// Coarse returns the un-eroded shape, so AO_COARSE_COMPENSATION pulls it back to match.
+					const float AO_COARSE_COMPENSATION = 0.82;
+					ambient += sampleSceneCoarse(largeNoisePos, curPos + vec3(0.0, 1.0, 0.0) * minstep, cloudceiling, cloudfloor, maskSample.a, largenoiseScale, coverage, curLod) * densityMultiplier * lightingdensityMultiplier * AO_COARSE_COMPENSATION;
 				}
 
 				
@@ -843,7 +851,7 @@ void main() {
 			}
 
 			if (i == 0){
-				newdensity = mix(newdensity, 0.0, traveledDistance / maxstep);
+				newdensity = mix(newdensity, 0.0, ditherValue);
 			}
 
 			density += newdensity;
@@ -879,8 +887,11 @@ void main() {
 	// stays visible. Keying on the cloud distance keeps near/thin clouds while still fading the horizon.
 	density *= clamp(smoothstep(maxstep * stepCount, minstep * stepCount, highestDensityDistance), 0.0, 1.0);
 
-	ambient = clamp(ambient / lightingSamples, 0.0, 1.0);
-	paintedColor = clamp(paintedColor / lightingSamples, 0.0, 1.0);
+	// Guard against 0.0/0.0 = NaN on clear-sky pixels (lightingSamples == 0), which would
+	// otherwise flow into output_color_image and poison the 3x3 TAA neighbourhood AABB.
+	float inverseLightingSamples = 1.0 / max(lightingSamples, 1.0);
+	ambient = clamp(ambient * inverseLightingSamples, 0.0, 1.0);
+	paintedColor = clamp(paintedColor * inverseLightingSamples, 0.0, 1.0);
 
 
 	vec3 ambientLight = genericData.data.ambientLightColor.rgb * totalLightPower;

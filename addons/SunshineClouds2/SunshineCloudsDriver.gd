@@ -112,33 +112,43 @@ func _process(delta : float):
 				clouds_resource.sampled_environment_fog_color = ambience_sample_environment.fog_light_color
 				#clouds_resource.cloud_ambient_color = ambience_sample_environment.fog_light_color
 			
-			if (tracked_directional_lights.size() * 2.0 != clouds_resource.directional_lights_data.size() \
-			or tracked_point_lights.size() * 2.0 != clouds_resource.point_lights_data.size()\
+			# retrieve_texture_data() skips null entries, so *_data arrays are compacted and their
+			# indices do not align with tracked_* indices. Compare against valid counts and walk
+			# with a separate data_index so empty inspector slots don't trigger per-frame re-uploads.
+			if (count_valid_entries(tracked_directional_lights) * 2 != clouds_resource.directional_lights_data.size() \
+			or count_valid_entries(tracked_point_lights) * 2 != clouds_resource.point_lights_data.size() \
+			or count_valid_entries(tracked_point_effectors) * 2 != clouds_resource.point_effector_data.size() \
 			or tracked_directional_lights.size() != tracked_directional_light_shadow_steps.size()):
 				
 				retrieve_texture_data()
 				return
 			
+			var data_index : int = 0
 			for i in range(tracked_directional_lights.size()):
 				if tracked_directional_lights[i] == null:
 					continue
-				if direction_light_data_changed(tracked_directional_lights[i], tracked_directional_light_shadow_steps[i], clouds_resource.directional_lights_data[i * 2], clouds_resource.directional_lights_data[i * 2 + 1]):
+				if direction_light_data_changed(tracked_directional_lights[i], tracked_directional_light_shadow_steps[i], clouds_resource.directional_lights_data[data_index * 2], clouds_resource.directional_lights_data[data_index * 2 + 1]):
 					retrieve_texture_data()
 					return
+				data_index += 1
 			
+			data_index = 0
 			for i in range(tracked_point_lights.size()):
 				if tracked_point_lights[i] == null:
 					continue
-				if point_light_data_changed(tracked_point_lights[i], clouds_resource.point_lights_data[i * 2], clouds_resource.point_lights_data[i * 2 + 1]):
+				if point_light_data_changed(tracked_point_lights[i], clouds_resource.point_lights_data[data_index * 2], clouds_resource.point_lights_data[data_index * 2 + 1]):
 					retrieve_texture_data()
 					return
+				data_index += 1
 			
+			data_index = 0
 			for i in range(tracked_point_effectors.size()):
 				if tracked_point_effectors[i] == null:
 					continue
-				if point_effector_data_changed(tracked_point_effectors[i], clouds_resource.point_effector_data[i * 2], clouds_resource.point_effector_data[i * 2 + 1]):
+				if point_effector_data_changed(tracked_point_effectors[i], clouds_resource.point_effector_data[data_index * 2], clouds_resource.point_effector_data[data_index * 2 + 1]):
 					retrieve_texture_data()
 					return
+				data_index += 1
 			
 	else:
 		update_continuously = false
@@ -219,9 +229,11 @@ func retrieve_texture_data():
 		if not tracked_directional_light_shadow_steps:
 			tracked_directional_light_shadow_steps = []
 		
-		if tracked_directional_light_shadow_steps.size() < tracked_directional_lights.size():
-			for i in range(tracked_directional_lights.size() - tracked_directional_light_shadow_steps.size()):
-				tracked_directional_light_shadow_steps.append(12)
+		# resize() so this array both grows and shrinks with tracked_directional_lights.
+		var previous_step_count : int = tracked_directional_light_shadow_steps.size()
+		tracked_directional_light_shadow_steps.resize(tracked_directional_lights.size())
+		for i in range(previous_step_count, tracked_directional_light_shadow_steps.size()):
+			tracked_directional_light_shadow_steps[i] = 12
 		
 		for i in range(tracked_directional_lights.size()):
 			if tracked_directional_lights[i] != null:
@@ -268,10 +280,20 @@ func wrap_vector(target, domain_size):
 
 	return target
 
+func count_valid_entries(tracked : Array) -> int:
+	var valid : int = 0
+	for entry in tracked:
+		if entry != null:
+			valid += 1
+	return valid
+
+const LIGHT_DIRECTION_EPSILON := 0.000001
+
 func direction_light_data_changed(light : DirectionalLight3D, shadowCount : int, dirData : Vector4, colorData : Vector4):
-	return light.global_transform.basis.z.x != dirData.x \
-		or light.global_transform.basis.z.y != dirData.y \
-		or light.global_transform.basis.z.z != dirData.z \
+	var look_dir : Vector3 = light.global_transform.basis.z.normalized()
+	return absf(look_dir.x - dirData.x) > LIGHT_DIRECTION_EPSILON \
+		or absf(look_dir.y - dirData.y) > LIGHT_DIRECTION_EPSILON \
+		or absf(look_dir.z - dirData.z) > LIGHT_DIRECTION_EPSILON \
 		or float(shadowCount) != dirData.w \
 		or light.light_color.r != colorData.x \
 		or light.light_color.g != colorData.y \

@@ -12,15 +12,19 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(binding = 0) uniform sampler2D raw_color_image;   // pass 1 raw colour (this frame)
-layout(binding = 1) uniform sampler2D raw_data_image;    // pass 1 raw data (init/traveled/finalDensity/depthBreak)
+layout(binding = 0) uniform sampler2D raw_color_image;             // pass 1 raw colour (this frame)
+layout(binding = 1) uniform sampler2D raw_data_image;              // pass 1 raw data (init/traveled/finalDensity/depthBreak)
 
-layout(rgba16f, binding = 2) uniform image2D accum_1A_image; // colour history ping-pong
-layout(rgba16f, binding = 3) uniform image2D accum_1B_image;
-layout(rgba32f, binding = 4) uniform image2D accum_2A_image; // data history ping-pong
-layout(rgba32f, binding = 5) uniform image2D accum_2B_image;
+// Ping-pong history bindings (swapped per frame via two uniform sets in SunshineClouds.gd):
+// Reading history colour via sampler2D (linear_sampler_no_repeat) gives smooth sub-pixel bilinear
+// reprojection under slow camera motion instead of integer texel snapping, while history data uses
+// nearest_sampler so distance and depthBreak flags never smear across depth discontinuities.
+layout(binding = 2) uniform sampler2D hist_color_image;            // previous frame resolved colour (linear)
+layout(rgba16f, binding = 3) uniform image2D out_hist_color_image; // next frame colour history
+layout(binding = 4) uniform sampler2D hist_data_image;             // previous frame resolved data (nearest)
+layout(rgba32f, binding = 5) uniform image2D out_hist_data_image;  // next frame data history
 
-layout(rgba16f, binding = 6) uniform image2D resolved_color_image; // -> post pass
+layout(rgba16f, binding = 6) uniform image2D resolved_color_image; // -> denoise / post pass
 layout(rgba32f, binding = 7) uniform image2D resolved_data_image;  // -> post pass
 
 layout(binding = 8) uniform uniformBuffer {
@@ -89,9 +93,11 @@ void main() {
 
 	float maxstep = genericData.data.max_step_distance;
 	float accumdecay = genericData.data.accumilation_decay;
-	float usingaccumA = genericData.data.isAccumulationA;
 
-	vec3 worldFinalPos = rayOrigin + raydirection * traveledDistance;
+	// Anchor reprojection on where the cloud actually IS (finalDensityDistance), not total march
+	// length (traveledDistance). For thin clouds over empty sky, traveledDistance runs to the full
+	// step budget, producing wrong motion vectors and smearing under camera rotation.
+	vec3 worldFinalPos = rayOrigin + raydirection * max(finalDensityDistance, 0.001);
 	vec3 delta = rayOrigin - scene_data_block.prev_data.main_cam_inv_view_matrix[3].xyz;
 	worldFinalPos += delta;
 
@@ -114,58 +120,49 @@ void main() {
 		reprojectedScreenPos = scene_data_block.prev_data.projection_matrix * reprojectedClipPos;
 	#endif
 
-	ndc = reprojectedScreenPos.xy / reprojectedScreenPos.w;
-	vec2 screen_position = (ndc * 0.5 + 0.5) - depthUV;
-	ivec2 adjustedUV = ivec2(int(screen_position.x * float(size.x)), int(screen_position.y * float(size.y))) + uv;
-	ivec2 clampedUV = clamp(adjustedUV, ivec2(0), size - ivec2(1));
+	vec2 reproj_uv = (reprojectedScreenPos.xy / reprojectedScreenPos.w) * 0.5 + 0.5;
+	bool offscreen = ovr || reprojectedScreenPos.w <= 0.0 ||
+		any(lessThan(reproj_uv, vec2(0.0))) || any(greaterThan(reproj_uv, vec2(1.0)));
 
 	float travelspeed = length(delta) + maxstep;
-	float if_break = max(float(ovr), abs(length(vec2(clampedUV - adjustedUV))));
-
-	// Fetch previous-frame resolved history at the reprojected location.
-	vec4 histColor;
-	vec4 histData;
-	if (usingaccumA > 0.0) {
-		histColor = imageLoad(accum_1A_image, clampedUV);
-		histData  = imageLoad(accum_2A_image, clampedUV);
-	} else {
-		histColor = imageLoad(accum_1B_image, clampedUV);
-		histData  = imageLoad(accum_2B_image, clampedUV);
-	}
 
 	vec4 resolvedColor;
 	vec4 resolvedData;
 
-	if (if_break > 0.0 || (currentDepthBreak != histData.a && abs(initialdistanceSample - histData.r) > travelspeed * 0.5)) {
-		// Disocclusion / offscreen / depth break: rebuild from this frame.
+	if (offscreen || accumdecay <= 0.0) {
+		// Disocclusion / offscreen / first frame: rebuild from this frame.
 		resolvedColor = raw;
 		resolvedData = vec4(initialdistanceSample, traveledDistance, finalDensityDistance, currentDepthBreak);
 	} else {
-		// Neighbourhood clamp + temporal blend. Colour is done in TONEMAPPED space so bright backlit rims
-		// near the sun can't leave HDR fireflies; alpha stays linear. Inverse-tonemap back to real HDR so the
-		// bilateral/post passes are unaffected (converged, noise-free pixels are preserved exactly).
-		vec3 hist_tm = taaTonemap(histColor.rgb);
-		vec3 clampedHist_tm = clamp(hist_tm, nmin_tm, nmax_tm);
-		vec3 resolved_tm = clampedHist_tm * accumdecay + raw_tm * (1.0 - accumdecay);
-		resolvedColor.rgb = taaUntonemap(resolved_tm);
-		float clampedHistA = clamp(histColor.a, amin, amax);
-		resolvedColor.a = clampedHistA * accumdecay + raw.a * (1.0 - accumdecay);
-		resolvedData.r = mix(histData.r, initialdistanceSample, 1.0 - accumdecay);
-		resolvedData.g = mix(histData.g, traveledDistance, 1.0 - accumdecay);
-		resolvedData.b = mix(histData.b, finalDensityDistance, 1.0 - accumdecay);
-		resolvedData.a = currentDepthBreak;
+		// Sub-pixel bilinear fetch for history colour, nearest fetch for distance/depthBreak data.
+		vec4 histColor = texture(hist_color_image, reproj_uv);
+		vec4 histData  = texture(hist_data_image, reproj_uv);
+
+		if (currentDepthBreak != histData.a && abs(initialdistanceSample - histData.r) > travelspeed * 0.5) {
+			resolvedColor = raw;
+			resolvedData = vec4(initialdistanceSample, traveledDistance, finalDensityDistance, currentDepthBreak);
+		} else {
+			// Neighbourhood clamp + temporal blend. Colour is done in TONEMAPPED space so bright backlit rims
+			// near the sun can't leave HDR fireflies; alpha stays linear. Inverse-tonemap back to real HDR so the
+			// bilateral/post passes are unaffected (converged, noise-free pixels are preserved exactly).
+			vec3 hist_tm = taaTonemap(histColor.rgb);
+			vec3 clampedHist_tm = clamp(hist_tm, nmin_tm, nmax_tm);
+			vec3 resolved_tm = clampedHist_tm * accumdecay + raw_tm * (1.0 - accumdecay);
+			resolvedColor.rgb = taaUntonemap(resolved_tm);
+			float clampedHistA = clamp(histColor.a, amin, amax);
+			resolvedColor.a = clampedHistA * accumdecay + raw.a * (1.0 - accumdecay);
+			resolvedData.r = mix(histData.r, initialdistanceSample, 1.0 - accumdecay);
+			resolvedData.g = mix(histData.g, traveledDistance, 1.0 - accumdecay);
+			resolvedData.b = mix(histData.b, finalDensityDistance, 1.0 - accumdecay);
+			resolvedData.a = currentDepthBreak;
+		}
 	}
 
 	resolvedData.r = min(resolvedData.r, initialdistanceSample);
 
-	// Write next-frame history (ping-pong) and the resolved output for the post pass.
-	if (usingaccumA > 0.0) {
-		imageStore(accum_1B_image, uv, resolvedColor);
-		imageStore(accum_2B_image, uv, resolvedData);
-	} else {
-		imageStore(accum_1A_image, uv, resolvedColor);
-		imageStore(accum_2A_image, uv, resolvedData);
-	}
+	// Write next-frame history (ping-pong) and the resolved output for the denoise/post pass.
+	imageStore(out_hist_color_image, uv, resolvedColor);
+	imageStore(out_hist_data_image, uv, resolvedData);
 
 	imageStore(resolved_color_image, uv, resolvedColor);
 	imageStore(resolved_data_image, uv, resolvedData);

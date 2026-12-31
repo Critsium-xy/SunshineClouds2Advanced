@@ -141,7 +141,7 @@ var general_data_buffer : RID = RID()
 var light_data_buffer : RID = RID()
 var point_sample_data_buffer : RID = RID()
 var accumulation_textures : Array[RID] = []
-var resized_depth : RID = RID()
+var resized_depths : Array[RID] = [] # one per view
 var last_size : Vector2i = Vector2i(0, 0)
 var color_images : Array[RID] = []
 var blit_screen_images : Array[RID] = []
@@ -187,8 +187,28 @@ func _init():
 	RenderingServer.call_on_render_thread(initialize_compute)
 
 func _notification(what):
-	if what == NOTIFICATION_PREDELETE and is_instance_valid(self):
-		RenderingServer.call_on_render_thread(clear_compute)
+	if what == NOTIFICATION_PREDELETE:
+		# Inlined on purpose: during PREDELETE of a RefCounted, calling our own methods
+		# fails ("base 'null instance'") - which is why the old
+		# `is_instance_valid(self)` + clear_compute path never freed anything.
+		# Keep this list in sync with clear_compute().
+		# Unlike clear_compute() (render thread), this notification can arrive on any
+		# thread (e.g. an editor resource-loader thread), and RenderingDevice.free_rid only
+		# works on the render thread: queue the frees there.
+		if not rd:
+			return
+		var rids := [pipeline, shader, prepass_pipeline, prepass_shader,
+				postpass_pipeline, postpass_shader, taa_pipeline, taa_shader,
+				denoise_pipeline, denoise_shader, display_pipeline, display_shader,
+				display_vertex_array, display_vertex_buffer,
+				nearest_sampler, linear_sampler, linear_sampler_no_repeat,
+				general_data_buffer, light_data_buffer, point_sample_data_buffer]
+		rids.append_array(resized_depths)
+		rids.append_array(accumulation_textures)
+		rids.append_array(blit_screen_images)
+		for rid in rids:
+			if rid is RID and rid.is_valid():
+				RenderingServer.call_on_render_thread(rd.free_rid.bind(rid))
 
 func clear_compute():
 	if rd:
@@ -272,9 +292,10 @@ func clear_compute():
 			rd.free_rid(point_sample_data_buffer)
 		point_sample_data_buffer = RID()
 		
-		if resized_depth.is_valid():
-			rd.free_rid(resized_depth)
-		resized_depth = RID()
+		for item in resized_depths:
+			if item.is_valid():
+				rd.free_rid(item)
+		resized_depths.clear()
 		
 		if accumulation_textures.size() > 0:
 			for item in accumulation_textures:
@@ -522,7 +543,7 @@ func _render_callback(effect_callback_type, render_data):
 			var view_count = buffers.get_view_count()
 			var rendersceneData : RenderSceneData = render_data.get_render_scene_data();
 			
-			if size != last_size or uniform_sets == null or uniform_sets.size() != view_count * 6 or color_images.size() == 0 or color_images[0] != buffers.get_color_layer(0) or blit_screen_images.size() == 0 or msaa_mode != last_msaa_mode:
+			if size != last_size or uniform_sets == null or uniform_sets.size() != view_count * 7 or color_images.size() == 0 or color_images[0] != buffers.get_color_layer(0) or blit_screen_images.size() == 0 or msaa_mode != last_msaa_mode:
 				initialize_compute()
 				initialize_raster_pipelines(buffers.get_color_layer(0, is_msaa_on), buffers.get_depth_layer(0, is_msaa_on))
 
@@ -534,6 +555,14 @@ func _render_callback(effect_callback_type, render_data):
 					if item.is_valid():
 						rd.free_rid(item)
 				blit_screen_images.clear()
+
+				# Shared across all views (previously created inside the per-view loop, leaking
+				# view_count - 1 copies on multi-view setups).
+				general_data_buffer = rd.uniform_buffer_create(256)
+				light_data_buffer = rd.uniform_buffer_create(6272)
+				var sampleData : PackedByteArray = []
+				sampleData.resize(512)
+				point_sample_data_buffer = rd.storage_buffer_create(512, sampleData)
 
 				for view in range(view_count):
 					color_images.append(buffers.get_color_layer(view, false))
@@ -552,6 +581,7 @@ func _render_callback(effect_callback_type, render_data):
 					base_colorformat.format = RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
 					base_colorformat.width = new_size.x
 					base_colorformat.height = new_size.y
+					base_colorformat.usage_bits |= RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 
 					# Color accumulation (accum_1) only carries cloud color/density, half precision
 					# is plenty and halves its per-frame read/write bandwidth vs the 32f data buffer.
@@ -559,6 +589,7 @@ func _render_callback(effect_callback_type, render_data):
 					half_colorformat.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
 					half_colorformat.width = new_size.x
 					half_colorformat.height = new_size.y
+					half_colorformat.usage_bits |= RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 					var blankImageData16 : PackedByteArray = []
 					blankImageData16.resize(new_size.x * new_size.y * 4 * 2)
 					
@@ -576,14 +607,13 @@ func _render_callback(effect_callback_type, render_data):
 					accumulation_textures.append(rd.texture_create(half_colorformat, RDTextureView.new(), [blankImageData16])) # idx 7: raw_color
 					accumulation_textures.append(rd.texture_create(base_colorformat, RDTextureView.new(), [blankImageData])) # idx 8: raw_data
 
-					general_data_buffer = rd.uniform_buffer_create(256)
-					
 					var depthformat : RDTextureFormat = rd.texture_get_format(depth_image)
 					depthformat.width = new_size.x
 					depthformat.height = new_size.y
 					depthformat.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
 					depthformat.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
-					resized_depth = rd.texture_create(depthformat, RDTextureView.new(), [])
+					var resized_depth : RID = rd.texture_create(depthformat, RDTextureView.new(), [])
+					resized_depths.append(resized_depth)
 
 					#region Prepass Compute Shader
 					var prepass_uniforms_array : Array[RDUniform] = []
@@ -688,16 +718,12 @@ func _render_callback(effect_callback_type, render_data):
 					camera_uniform.add_id(general_data_buffer)
 					uniforms_array.append(camera_uniform)
 					
-					light_data_buffer = rd.uniform_buffer_create(6272)
 					var light_data_uniform = RDUniform.new()
 					light_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
 					light_data_uniform.binding = 15
 					light_data_uniform.add_id(light_data_buffer)
 					uniforms_array.append(light_data_uniform)
 					
-					var sampleData : PackedByteArray = []
-					sampleData.resize(512)
-					point_sample_data_buffer = rd.storage_buffer_create(512, sampleData)
 					var point_sample_data_uniform = RDUniform.new()
 					point_sample_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
 					point_sample_data_uniform.binding = 16
@@ -714,72 +740,79 @@ func _render_callback(effect_callback_type, render_data):
 					uniform_sets.append(rd.uniform_set_create(uniforms_array, shader, 0))
 					#endregion
 
-					#region TAA Resolve Compute Shader
-					var taa_uniforms_array : Array[RDUniform] = []
+					#region TAA Resolve Compute Shader (2 ping-pong sets: read history via sampler2D, write next via image2D)
+					for ping_pong in range(2):
+						var taa_uniforms_array : Array[RDUniform] = []
+						var read_color_idx : int = view * 9 + (2 if ping_pong == 0 else 3)
+						var write_color_idx : int = view * 9 + (3 if ping_pong == 0 else 2)
+						var read_data_idx : int = view * 9 + (4 if ping_pong == 0 else 5)
+						var write_data_idx : int = view * 9 + (5 if ping_pong == 0 else 4)
 
-					var taa_raw_color_uniform = RDUniform.new()
-					taa_raw_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-					taa_raw_color_uniform.binding = 0
-					taa_raw_color_uniform.add_id(nearest_sampler)
-					taa_raw_color_uniform.add_id(accumulation_textures[view * 9 + 7])
-					taa_uniforms_array.append(taa_raw_color_uniform)
+						var taa_raw_color_uniform = RDUniform.new()
+						taa_raw_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+						taa_raw_color_uniform.binding = 0
+						taa_raw_color_uniform.add_id(nearest_sampler)
+						taa_raw_color_uniform.add_id(accumulation_textures[view * 9 + 7])
+						taa_uniforms_array.append(taa_raw_color_uniform)
 
-					var taa_raw_data_uniform = RDUniform.new()
-					taa_raw_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-					taa_raw_data_uniform.binding = 1
-					taa_raw_data_uniform.add_id(nearest_sampler)
-					taa_raw_data_uniform.add_id(accumulation_textures[view * 9 + 8])
-					taa_uniforms_array.append(taa_raw_data_uniform)
+						var taa_raw_data_uniform = RDUniform.new()
+						taa_raw_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+						taa_raw_data_uniform.binding = 1
+						taa_raw_data_uniform.add_id(nearest_sampler)
+						taa_raw_data_uniform.add_id(accumulation_textures[view * 9 + 8])
+						taa_uniforms_array.append(taa_raw_data_uniform)
 
-					var taa_accum1A_uniform = RDUniform.new()
-					taa_accum1A_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					taa_accum1A_uniform.binding = 2
-					taa_accum1A_uniform.add_id(accumulation_textures[view * 9 + 2])
-					taa_uniforms_array.append(taa_accum1A_uniform)
+						var taa_hist_color_uniform = RDUniform.new()
+						taa_hist_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+						taa_hist_color_uniform.binding = 2
+						taa_hist_color_uniform.add_id(linear_sampler_no_repeat)
+						taa_hist_color_uniform.add_id(accumulation_textures[read_color_idx])
+						taa_uniforms_array.append(taa_hist_color_uniform)
 
-					var taa_accum1B_uniform = RDUniform.new()
-					taa_accum1B_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					taa_accum1B_uniform.binding = 3
-					taa_accum1B_uniform.add_id(accumulation_textures[view * 9 + 3])
-					taa_uniforms_array.append(taa_accum1B_uniform)
+						var taa_out_hist_color_uniform = RDUniform.new()
+						taa_out_hist_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+						taa_out_hist_color_uniform.binding = 3
+						taa_out_hist_color_uniform.add_id(accumulation_textures[write_color_idx])
+						taa_uniforms_array.append(taa_out_hist_color_uniform)
 
-					var taa_accum2A_uniform = RDUniform.new()
-					taa_accum2A_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					taa_accum2A_uniform.binding = 4
-					taa_accum2A_uniform.add_id(accumulation_textures[view * 9 + 4])
-					taa_uniforms_array.append(taa_accum2A_uniform)
+						var taa_hist_data_uniform = RDUniform.new()
+						taa_hist_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+						taa_hist_data_uniform.binding = 4
+						taa_hist_data_uniform.add_id(nearest_sampler)
+						taa_hist_data_uniform.add_id(accumulation_textures[read_data_idx])
+						taa_uniforms_array.append(taa_hist_data_uniform)
 
-					var taa_accum2B_uniform = RDUniform.new()
-					taa_accum2B_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					taa_accum2B_uniform.binding = 5
-					taa_accum2B_uniform.add_id(accumulation_textures[view * 9 + 5])
-					taa_uniforms_array.append(taa_accum2B_uniform)
+						var taa_out_hist_data_uniform = RDUniform.new()
+						taa_out_hist_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+						taa_out_hist_data_uniform.binding = 5
+						taa_out_hist_data_uniform.add_id(accumulation_textures[write_data_idx])
+						taa_uniforms_array.append(taa_out_hist_data_uniform)
 
-					var taa_resolved_color_uniform = RDUniform.new()
-					taa_resolved_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					taa_resolved_color_uniform.binding = 6
-					taa_resolved_color_uniform.add_id(accumulation_textures[view * 9 + 1])
-					taa_uniforms_array.append(taa_resolved_color_uniform)
+						var taa_resolved_color_uniform = RDUniform.new()
+						taa_resolved_color_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+						taa_resolved_color_uniform.binding = 6
+						taa_resolved_color_uniform.add_id(accumulation_textures[view * 9 + 1])
+						taa_uniforms_array.append(taa_resolved_color_uniform)
 
-					var taa_resolved_data_uniform = RDUniform.new()
-					taa_resolved_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-					taa_resolved_data_uniform.binding = 7
-					taa_resolved_data_uniform.add_id(accumulation_textures[view * 9 + 0])
-					taa_uniforms_array.append(taa_resolved_data_uniform)
+						var taa_resolved_data_uniform = RDUniform.new()
+						taa_resolved_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+						taa_resolved_data_uniform.binding = 7
+						taa_resolved_data_uniform.add_id(accumulation_textures[view * 9 + 0])
+						taa_uniforms_array.append(taa_resolved_data_uniform)
 
-					var taa_camera_uniform = RDUniform.new()
-					taa_camera_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
-					taa_camera_uniform.binding = 8
-					taa_camera_uniform.add_id(general_data_buffer)
-					taa_uniforms_array.append(taa_camera_uniform)
+						var taa_camera_uniform = RDUniform.new()
+						taa_camera_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
+						taa_camera_uniform.binding = 8
+						taa_camera_uniform.add_id(general_data_buffer)
+						taa_uniforms_array.append(taa_camera_uniform)
 
-					var taa_camera_data_uniform = RDUniform.new()
-					taa_camera_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
-					taa_camera_data_uniform.binding = 9
-					taa_camera_data_uniform.add_id(cameraData)
-					taa_uniforms_array.append(taa_camera_data_uniform)
+						var taa_camera_data_uniform = RDUniform.new()
+						taa_camera_data_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
+						taa_camera_data_uniform.binding = 9
+						taa_camera_data_uniform.add_id(cameraData)
+						taa_uniforms_array.append(taa_camera_data_uniform)
 
-					uniform_sets.append(rd.uniform_set_create(taa_uniforms_array, taa_shader, 0))
+						uniform_sets.append(rd.uniform_set_create(taa_uniforms_array, taa_shader, 0))
 					#endregion
 
 					#region Denoise Compute Shader
@@ -921,38 +954,38 @@ func _render_callback(effect_callback_type, render_data):
 			for view in view_count:
 				var prepass_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(prepass_list, prepass_pipeline)
-				rd.compute_list_bind_uniform_set(prepass_list, uniform_sets[view * 6], 0)
+				rd.compute_list_bind_uniform_set(prepass_list, uniform_sets[view * 7], 0)
 				rd.compute_list_dispatch(prepass_list, x_groups, y_groups, 1)
 				rd.compute_list_end()
 
 				var compute_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(compute_list, pipeline)
-				rd.compute_list_bind_uniform_set(compute_list, uniform_sets[view * 6 + 1], 0)
+				rd.compute_list_bind_uniform_set(compute_list, uniform_sets[view * 7 + 1], 0)
 				rd.compute_list_dispatch(compute_list, x_groups, y_groups, 1)
 				rd.compute_list_end()
 
 				var taa_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(taa_list, taa_pipeline)
-				rd.compute_list_bind_uniform_set(taa_list, uniform_sets[view * 6 + 2], 0)
+				rd.compute_list_bind_uniform_set(taa_list, uniform_sets[view * 7 + (2 if accumulation_is_a else 3)], 0)
 				rd.compute_list_dispatch(taa_list, x_groups, y_groups, 1)
 				rd.compute_list_end()
 
 				if denoise_enabled:
 					var denoise_list = rd.compute_list_begin()
 					rd.compute_list_bind_compute_pipeline(denoise_list, denoise_pipeline)
-					rd.compute_list_bind_uniform_set(denoise_list, uniform_sets[view * 6 + 3], 0)
+					rd.compute_list_bind_uniform_set(denoise_list, uniform_sets[view * 7 + 4], 0)
 					rd.compute_list_dispatch(denoise_list, x_groups, y_groups, 1)
 					rd.compute_list_end()
 
 				var postpass_list = rd.compute_list_begin()
 				rd.compute_list_bind_compute_pipeline(postpass_list, postpass_pipeline)
-				rd.compute_list_bind_uniform_set(postpass_list, uniform_sets[view * 6 + 4], 0)
+				rd.compute_list_bind_uniform_set(postpass_list, uniform_sets[view * 7 + 5], 0)
 				rd.compute_list_dispatch(postpass_list, prepass_x_groups, prepass_y_groups, 1)
 				rd.compute_list_end()
 
 				var display_list := rd.draw_list_begin(framebuffer, RenderingDevice.DRAW_DEFAULT_ALL)
 				rd.draw_list_bind_render_pipeline(display_list, display_pipeline)
-				rd.draw_list_bind_uniform_set(display_list, uniform_sets[view * 6 + 5], 0)
+				rd.draw_list_bind_uniform_set(display_list, uniform_sets[view * 7 + 6], 0)
 				rd.draw_list_bind_vertex_array(display_list, display_vertex_array)
 				rd.draw_list_draw(display_list, false, 1)
 				rd.draw_list_end()
